@@ -11,12 +11,13 @@ Operating the plugin before and during a CTF. For installation see the
 | Docker Connection Type | `local` (socket mount) or `ssh` (remote host; the plugin writes the key, `known_hosts` and an SSH config alias for you) | local |
 | Connection Hostname | Host/IP shown to players in connection info. **Must be a different domain/IP than CTFd itself** — see the cookie-theft warning in the README | localhost |
 | Container Expiration | Instance lifetime in minutes | 60 |
-| Default Max Renewals | How many +5 min extensions a player gets | 3 |
+| Default Max Renewals | How many extensions a player gets | 3 |
+| Renewal Length | Minutes one "Extend" adds (1–1440) | 5 |
 | Port Range | Host ports allocated to instances | 30000–31000 |
 | Max Concurrent Containers (per User/Team) | Per-account instance cap; the error message tells players which challenges hold their slots | 3 |
 | Max Simultaneous Provisions (global) | How many containers the platform starts at once; extra requests get "try again in a few seconds". Protects the Docker host at CTF start | 4 |
 | Max Memory / Max CPU | Global resource defaults (per-challenge overrides win) | 512m / 0.5 |
-| Subdomain routing | Traefik-based per-challenge subdomains for web challenges — see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md) | off |
+| Subdomain routing | Traefik-based subdomains for the http endpoints of a challenge (ssh/tcp/https endpoints keep host ports) — see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md) | off |
 | Discord Webhook | Receives cheat alerts, provisioning errors and infrastructure alerts; test buttons included. Must be an `https://discord.com/api/webhooks/...` URL | empty |
 | Auto-ban on Flag Reuse | `off`, `submitter` or `both` — see Cheat Log below | off |
 
@@ -56,6 +57,13 @@ user's `~/.ssh` (`/home/ctfd/.ssh` in the official image, uid 1001):
 The SSH config and `known_hosts` are regenerated from the settings at every
 start, so only the key really needs the volume. Without it, the log says
 `Docker SSH key missing at ...` after a recreate: paste the key again.
+
+**SSH sessions**: every Docker API connection is one SSH session
+(`docker system dial-stdio`) on a single SSH connection. The plugin keeps at
+most 6 of them and makes further calls wait for a free one, because sshd
+refuses sessions beyond `MaxSessions` (default 10) with
+`ChannelException(2, 'Connect failed')`. If the Docker host's sshd sets
+`MaxSessions` below 7, raise it.
 
 **Docker host outages**: if the Docker host is unreachable at startup or
 drops later, the plugin keeps running and reconnects on its own (first

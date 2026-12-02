@@ -29,20 +29,46 @@ throttle).
   "status": "created | existing",
   "instance_uuid": "…",
   "connection": {
+    "endpoints": [                     // one per port, in the admin's order
+      {"label": "web", "protocol": "http", "host": "10.0.0.5", "port": 30001,
+       "url": "http://10.0.0.5:30001/"},
+      {"label": "ssh", "protocol": "ssh", "host": "10.0.0.5", "port": 30002,
+       "command": "ssh ctf@10.0.0.5 -p 30002"},
+      {"label": "debug", "protocol": "tcp", "host": "10.0.0.5", "port": 30003,
+       "command": "nc 10.0.0.5 30003"}
+    ],
+    "info": "…",                        // the challenge's connection info text
+    // older fields, kept for existing clients:
     "host": "…", "port": 30001,
     "ports": {"80": 30001},            // or {"web:80": 30001} in compose mode
-    "type": "http", "info": "…",
+    "type": "http",
     "urls": [{"port": 80, "url": "https://…"}]   // subdomain routing only
   },
   "expires_at": 1784184569000,          // ms epoch
   "renewal_count": 0,
-  "max_renewals": 3
+  "max_renewals": 3,
+  "renew_minutes": 5
 }
 ```
-Notable errors: `403` when the concurrent-container limit is reached (the
-message names the blocking challenges), `500` with a readable message when
-the challenge is already solved, the image is missing on the Docker host, or
-the platform is saturated (throttle).
+
+`endpoints` entries: `label` (underscores shown as spaces), `protocol`
+(`http`, `https`, `ssh`, `tcp`), `host`, `port`, and `url` for http/https or
+`command` for ssh/tcp. With subdomain routing an http endpoint has the
+subdomain as `host`, port 443 and `url` `https://<subdomain>/`. Instances
+created before labelled ports get their endpoints derived from the
+challenge's ports.
+
+Errors (JSON `{"error": "…"}`, the message is meant for the player):
+
+| Status | When |
+|--------|------|
+| 404 | Unknown, hidden or not-yet-visible challenge (also for `/restart`, `/renew`, `/info`) |
+| 403 | Prerequisites of the challenge not solved; concurrent-container limit reached (the message names the blocking challenges) |
+| 409 | Challenge already solved; renewal limit reached |
+| 429 | Another start for the same account is in progress; rate limit |
+| 503 | Docker host unreachable ("The challenge server cannot be reached right now"); global provisioning throttle saturated |
+| 400 | Other expected failures (e.g. image missing on the Docker host) |
+| 500 | Unexpected error; the message is generic, details are in the CTFd log |
 
 ### `GET /info/<challenge_id>` — current instance state
 Returns `{"status": "not_found"}` when there is no active instance (also
@@ -52,7 +78,8 @@ plus `"status": "running" | "provisioning"`.
 ### `POST /renew` — extend expiry
 Rate limit: 10/min. Body: `{"challenge_id": <int>}`
 
-Adds 5 minutes **on top of the remaining time**, up to `max_renewals`.
+Adds the configured renewal length (setting `renew_extension_minutes`,
+default 5 minutes) **on top of the remaining time**, up to `max_renewals`.
 Returns `{"success": true, "expires_at": <ms>, "renewal_count": <int>}`.
 
 ### `POST /stop` — terminate the instance
@@ -64,8 +91,9 @@ there is nothing to stop.
 ### `POST /restart` — fresh instance, fresh flag
 Rate limit: 6/min. Body: `{"challenge_id": <int>}`
 
-Stops the current instance (deleting its temporary flag) and provisions a
-new one. Response has the `/request` shape with `"status": "restarted"`.
+Stops the current instance (its flag stops validating) and provisions a
+new one. Counts against the concurrent-container limit like `/request`.
+Response has the `/request` shape with `"status": "restarted"`.
 
 ### `GET /running` — challenges with an active instance
 Used by the board indicator. Returns `{"challenge_ids": [3, 7]}`.
@@ -88,7 +116,7 @@ All endpoints require an admin session (`@admins_only`).
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /api/instances` | List instances. Query: `status`, `challenge_id`, `account_id`, `limit` (≤500). Returns `{"instances": [...]}` |
+| `GET /api/instances` | List instances. Query: `status`, `challenge_id`, `account_id`, `limit` (≤500). Returns `{"instances": [...]}`; each has `ports` and `endpoints` (same shape as the player API) |
 | `POST /api/instances/<id>/stop` | Stop one instance |
 | `DELETE /api/instances/<id>` | Stop (if running) and delete the DB row |
 | `GET /api/instances/<id>/logs` | Last 500 container log lines: `{"logs": "…"}` |
@@ -107,7 +135,7 @@ admin's own account and returns:
 {
   "success": true,
   "instance_uuid": "…",
-  "connection": {"host": "…", "port": 30001, "ports": {…}},
+  "connection": {"endpoints": [ … ], "host": "…", "port": 30001, "ports": {…}},
   "expires_at": "2026-07-16T08:00:00",
   "flag": "CTF{…}",          // decrypted - admin only
   "logs": "first 20 log lines"
@@ -128,8 +156,8 @@ Returns `500` with a diagnostic when the container dies right after start.
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /api/config` | All plugin settings as `{"config": {key: value}}` |
-| `POST /api/config` | Update settings (JSON object of key/values). `docker_type: "ssh"` additionally writes the SSH key/known_hosts/config files and reconnects |
+| `GET /api/config` | Plugin settings as `{"config": {key: value}, "ssh_key": {…}}`; secrets are masked and the SSH key is described only by its fingerprint |
+| `POST /api/config` | Update settings (JSON object of key/values). Every value is validated and unknown keys are refused (`400` with the reason, nothing saved). `ssh_key_content` is written to disk only. Reconnects when the Docker connection changed; the answer includes `docker_connected` / `docker_error` |
 
 ### Monitoring & exports
 
@@ -146,3 +174,15 @@ Returns `500` with a diagnostic when the container dies right after start.
 | Endpoint | Description |
 |----------|-------------|
 | `GET /download-template` | CSV template with example rows |
+
+Challenge fields of the `container` type accepted by CTFd's
+`POST /api/v1/challenges` and `PATCH /api/v1/challenges/<id>`: besides the
+usual CTFd fields, `image`, `port_spec` (labelled ports, e.g.
+`"web:80:http, ssh:22:ssh"`; the legacy `internal_port` / `internal_ports`
+are accepted too), `ssh_username`, `command`, `connection_type`,
+`connection_info`, `compose_yaml`, `flag_pattern` (or `flag_mode`,
+`flag_prefix`, `flag_suffix`, `random_flag_length`), `capabilities`,
+`drop_all_caps`, `no_new_privileges`, `memory_limit`, `cpu_limit`,
+`pids_limit`, and the dynamic scoring fields. Invalid ports, SSH username,
+flag pattern or compose file are refused with CTFd's error format, e.g.
+`{"success": false, "errors": {"": ["Ports: Label \"web\" is used twice"]}}`.

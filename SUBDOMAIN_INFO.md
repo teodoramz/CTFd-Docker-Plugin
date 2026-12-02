@@ -17,6 +17,21 @@ Traditionally, container challenges are accessed via `HOST:PORT` (e.g., `ctf.exa
 
 It is crucial to understand that the **CTFd Plugin does NOT route traffic**. It only "tags" containers. The routing infrastructure (Traefik + Cloudflare) does the rest.
 
+### Which ports get a subdomain
+
+Only **http** endpoints of a challenge's labelled ports are routed through
+Traefik. The first one gets `c-<id>.<base domain>`, every further one
+`c-<id>-<label>.<base domain>` (label lower-cased, `_` as `-`). **ssh**,
+**tcp** and **https** endpoints are published on a host port as usual and
+shown as `ssh user@host -p PORT` / `nc host port` / `https://host:PORT/`,
+using the Connection Hostname setting. A challenge such as
+`web:80:http, ssh:22:ssh` therefore shows a subdomain link for `web` and an
+ssh command with a host port for `ssh`. Multi-container (compose)
+challenges always use host ports.
+
+Traefik routers are attached to the `web` entrypoint; players get `https://`
+links because TLS is terminated in front of Traefik (Cloudflare in this guide).
+
 ### Components & Roles
 
 | Component | Role | Description |

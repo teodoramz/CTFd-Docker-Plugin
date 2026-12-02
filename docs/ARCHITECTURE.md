@@ -48,8 +48,8 @@ flowchart LR
 
 | Model | Table | Purpose |
 |-------|-------|---------|
-| `ContainerChallenge` | `container_challenge` (joined inheritance from `challenges`) | Challenge config: image or `compose_yaml`, ports, command, capabilities, flag pattern, scoring, per-challenge resource overrides |
-| `ContainerInstance` | `container_instances` | One row per spawned instance: owner account, container id(s), connection info, flag (encrypted + hashed), status, expiry |
+| `ContainerChallenge` | `container_challenge` (joined inheritance from `challenges`) | Challenge config: image or `compose_yaml`, ports (`port_spec` = canonical `label:port:protocol` list; `internal_ports` / `internal_port` mirror its numbers for older code), `ssh_username`, command, capabilities, flag pattern, scoring, per-challenge resource overrides |
+| `ContainerInstance` | `container_instances` | One row per spawned instance: owner account, container id(s), published ports, connection info (incl. the player `endpoints` list), flag (encrypted + hashed), status, expiry |
 | `ContainerFlag` | `container_flags` | Per-instance flag hash for anti-cheat (random flag mode only); unique `flag_hash` |
 | `ContainerFlagAttempt` | `container_flag_attempts` | Every submission attempt, incl. cheat flagging |
 | `ContainerAuditLog` | `container_audit_logs` | Full event trail (lifecycle, submissions, cheat detections) |
@@ -58,6 +58,11 @@ flowchart LR
 Schema upgrades on existing databases are handled by `_ensure_schema()` in
 `__init__.py` — `create_all()` cannot ALTER existing tables, so new columns
 are added explicitly (idempotent, runs at every plugin load).
+
+Pure logic (port specs, compose parsing, flag patterns and verdicts,
+settings validation, port selection, backoff) lives in `utils/`, which
+imports nothing from CTFd, Flask, SQLAlchemy or docker, so `tests/` can test
+it without a CTFd install.
 
 ## Instance Lifecycle
 
@@ -129,7 +134,9 @@ Per-instance networks carry the same labels.
 1. **Redis keyspace notifications** (precise): a `container:expire:<uuid>`
    key with TTL is set at start; a listener thread subscribed to
    `__keyevent@<db>__:expired` stops the instance the second the key expires.
-   Renewals extend the TTL (and the DB expiry) additively.
+   Renewals extend the TTL (and the DB expiry) additively; a missing key
+   is recreated. The listener reconnects (2 s to 60 s backoff) when Redis
+   goes away.
 2. **APScheduler backup poller** (1 min): catches anything the listener
    missed (Redis restart, missed event, listener down).
 

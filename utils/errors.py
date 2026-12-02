@@ -42,3 +42,7 @@ class ProvisioningBusy(ContainerError):
 class DockerUnavailable(ContainerError):
     """The Docker host cannot be reached at the moment."""
     status_code = 503
+
+
+class RenewalLimitReached(ContainerError):
+    status_code = 409

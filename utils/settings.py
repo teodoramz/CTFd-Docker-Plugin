@@ -34,7 +34,7 @@ FIELDS = {
     'ssh_user': ('SSH user', lambda x, f: v.validate_ssh_user(x or 'root')),
     'ssh_known_hosts': ('Known hosts', lambda x, f: (x or '').strip()),
     'connection_host': ('Connection hostname', lambda x, f: v.validate_host(x, f, allow_empty=True)),
-    'default_timeout': ('Default timeout', lambda x, f: str(v.validate_int(x, f, 0, 7 * 24 * 60))),
+    'default_timeout': ('Default timeout', lambda x, f: str(v.validate_int(x, f, 1, 7 * 24 * 60))),
     'max_renewals': ('Max renewals', lambda x, f: str(v.validate_int(x, f, 0, 1000))),
     'max_memory': ('Memory limit', lambda x, f: v.validate_memory(x)),
     'max_cpu': ('CPU limit', lambda x, f: v.validate_cpu(x)),

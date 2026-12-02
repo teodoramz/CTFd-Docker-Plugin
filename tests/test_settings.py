@@ -61,3 +61,10 @@ def test_cheat_autoban_setting():
     assert clean_settings({'cheat_autoban': 'Both'}, CURRENT) == {'cheat_autoban': 'both'}
     with pytest.raises(ValueError):
         clean_settings({'cheat_autoban': 'yes'}, CURRENT)
+
+
+def test_timeout_zero_is_refused():
+    # "0 = never" used to make instances expire immediately
+    with pytest.raises(ValueError, match='at least 1'):
+        clean_settings({'default_timeout': '0'}, CURRENT)
+    assert clean_settings({'default_timeout': '45'}, CURRENT) == {'default_timeout': '45'}

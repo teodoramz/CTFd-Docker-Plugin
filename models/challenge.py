@@ -59,14 +59,25 @@ class ContainerChallenge(Challenges):
     max_renewals = db.Column(db.Integer, nullable=True)
     
     def get_timeout_minutes(self):
-        """Get timeout from global config"""
+        """
+        Instance lifetime from the global config. There is no "never
+        expires": values below 1 (older versions documented 0 as infinite,
+        but it made instances expire immediately) fall back to 60.
+        """
         from ..models.config import ContainerConfig
-        return int(ContainerConfig.get('default_timeout', '60'))
+        try:
+            minutes = int(ContainerConfig.get('default_timeout', '60'))
+        except (TypeError, ValueError):
+            minutes = 60
+        return minutes if minutes >= 1 else 60
     
     def get_max_renewals(self):
         """Get max renewals from global config"""
         from ..models.config import ContainerConfig
-        return int(ContainerConfig.get('max_renewals', '3'))
+        try:
+            return max(0, int(ContainerConfig.get('max_renewals', '3')))
+        except (TypeError, ValueError):
+            return 3
     
     def get_memory_limit(self):
         """Get memory limit: per-challenge override, else global config"""

@@ -17,7 +17,7 @@ from .flag_service import FlagService
 from .port_manager import PortManager
 from ..utils.errors import (
     AlreadySolved, ChallengeUnavailable, ContainerLimitReached,
-    DockerUnavailable, ProvisioningBusy, StartInProgress,
+    DockerUnavailable, ProvisioningBusy, RenewalLimitReached, StartInProgress,
 )
 from ..utils.limits import limit_message, parse_limit
 
@@ -736,7 +736,7 @@ class ContainerService:
         # Check renewal limit
         max_renewals = challenge.get_max_renewals()
         if instance.renewal_count >= max_renewals:
-            raise Exception(f"Maximum renewals ({max_renewals}) reached")
+            raise RenewalLimitReached(f"Maximum renewals ({max_renewals}) reached")
         
         # Extend expiration by 5 minutes (fixed)
         extend_minutes = 5

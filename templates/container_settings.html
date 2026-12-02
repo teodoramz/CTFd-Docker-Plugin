@@ -46,7 +46,7 @@
 					<h6 class="font-weight-bold text-uppercase text-muted mb-2">Limits & Resources</h6>
 					<dl class="mb-0">
 						<dt>Expiration</dt>
-						<dd>Minutes before container is killed. 0 = Infinite.</dd>
+						<dd>Minutes before container is killed (at least 1).</dd>
 						<dt>Max Renewals</dt>
 						<dd>How many times user can extend time (+5 mins each).</dd>
 						<dt>Concurrent Limit</dt>
@@ -157,10 +157,10 @@
 
 			<div class="form-group">
 				<label for="container_expiration">Default Container Timeout (minutes)</label>
-				<input class="form-control" type="number" name="default_timeout" id="container_expiration"
+				<input class="form-control" type="number" min="1" name="default_timeout" id="container_expiration"
 					placeholder="30" value="{{ settings.container_expiration }}">
 				<small class="form-text text-muted">
-					How long containers run before auto-termination (0 = never)
+					How long containers run before auto-termination, in minutes (at least 1; players can extend it with renewals)
 				</small>
 			</div>
 

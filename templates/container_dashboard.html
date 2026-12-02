@@ -344,7 +344,17 @@
 					</div>
 				</td>
 				<td class="text-center">
-					{% if instance.connection_ports and instance.connection_ports|length > 0 %}
+					{% set endpoints = (instance.connection_info or {}).get('endpoints') %}
+					{% if endpoints %}
+					<div class="d-flex flex-wrap justify-content-center">
+						{% for ep in endpoints %}
+						<div class="port-tag" title="{{ ep.url or ep.command }}">
+							<strong>{{ ep.label }}</strong> <span class="text-muted">{{ ep.protocol }}</span>
+							{% if ep.url and ep.port == 443 and not ep.command %}{{ ep.host }}{% else %}{{ ep.port }}{% endif %}
+						</div>
+						{% endfor %}
+					</div>
+					{% elif instance.connection_ports and instance.connection_ports|length > 0 %}
 					<div class="d-flex flex-wrap justify-content-center">
 						{% for int_p, ext_p in instance.connection_ports.items() %}
 						<div class="port-tag">
@@ -559,7 +569,13 @@
 			if (data.success) {
 				const conn = data.connection || {};
 				let connText = '';
-				if (conn.ports && Object.keys(conn.ports).length > 0) {
+				if (Array.isArray(conn.endpoints) && conn.endpoints.length > 0) {
+					// Labelled endpoints, in the order players see them
+					connText = conn.endpoints.map(function (ep) {
+						return '<strong>' + escapeHtml(ep.label) + '</strong> <span class="text-muted">(' +
+							escapeHtml(ep.protocol) + ')</span> <code>' + escapeHtml(ep.url || ep.command || '') + '</code>';
+					}).join('<br>');
+				} else if (conn.ports && Object.keys(conn.ports).length > 0) {
 					connText = Object.entries(conn.ports).map(function (entry) {
 						return escapeHtml(conn.host || '?') + ':' + escapeHtml(entry[1]) +
 							' <span class="text-muted">(internal ' + escapeHtml(entry[0]) + ')</span>';

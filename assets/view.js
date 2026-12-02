@@ -185,11 +185,11 @@ function view_container_info(challenge_id) {
         .then(response => response.json())
         .then(data => {
             // console.log("[Container] Info response:", data);
-            alert.innerHTML = ""; // Remove spinner
+            alert.textContent = ""; // Remove spinner
 
             if (data.status == "not_found") {
                 clearExpiryTicker();
-                alert.innerHTML = "No active instance. Click 'Fetch Instance' to start.";
+                alert.textContent = "No active instance. Click 'Fetch Instance' to start.";
                 hideChallengeUpdate();
                 toggleChallengeCreate();
             } else if (data.status == "running" || data.status == "provisioning") {
@@ -205,7 +205,7 @@ function view_container_info(challenge_id) {
                 toggleChallengeUpdate();
             } else {
                 clearExpiryTicker();
-                alert.innerHTML = data.error || "Unknown status";
+                alert.textContent = data.error || "Unknown status";
                 alert.classList.add("alert-danger");
                 hideChallengeUpdate();
                 toggleChallengeCreate();
@@ -213,7 +213,7 @@ function view_container_info(challenge_id) {
         })
         .catch(error => {
             console.error("[Container] Fetch error:", error);
-            alert.innerHTML = "Error fetching container info.";
+            alert.textContent = "Error fetching container info.";
             alert.classList.add("alert-danger");
             toggleChallengeCreate();
         })
@@ -259,9 +259,9 @@ function container_request(challenge_id) {
             return data;
         })
         .then(data => {
-            alert.innerHTML = ""; // Remove spinner
+            alert.textContent = ""; // Remove spinner
             if (data.error || !data.connection || !data.expires_at) {
-                alert.innerHTML = data.error || "Invalid server response. Please try again.";
+                alert.textContent = data.error || "Invalid server response. Please try again.";
                 alert.classList.add("alert-danger");
                 toggleChallengeCreate();
             } else {
@@ -279,7 +279,7 @@ function container_request(challenge_id) {
         })
         .catch(error => {
             console.error("[Container] Request error:", error);
-            alert.innerHTML = error && error.message ? error.message : "Error requesting container.";
+            alert.textContent = error && error.message ? error.message : "Error requesting container.";
             alert.classList.add("alert-danger");
             toggleChallengeCreate();
         })
@@ -303,9 +303,9 @@ function container_renew(challenge_id) {
     })
         .then(response => response.json())
         .then(data => {
-            alert.innerHTML = ""; // Remove spinner
+            alert.textContent = ""; // Remove spinner
             if (data.error) {
-                alert.innerHTML = data.error;
+                alert.textContent = data.error;
                 alert.classList.add("alert-danger");
             } else {
                 // Fetch updated info
@@ -313,7 +313,7 @@ function container_renew(challenge_id) {
             }
         })
         .catch(error => {
-            alert.innerHTML = "Error renewing container.";
+            alert.textContent = "Error renewing container.";
             alert.classList.add("alert-danger");
             console.error("Fetch error:", error);
         })
@@ -334,20 +334,20 @@ function container_stop(challenge_id) {
     })
         .then(response => response.json())
         .then(data => {
-            alert.innerHTML = ""; // Remove spinner
+            alert.textContent = ""; // Remove spinner
             if (data.error) {
-                alert.innerHTML = data.error;
+                alert.textContent = data.error;
                 alert.classList.add("alert-danger");
             } else {
                 clearExpiryTicker();
-                alert.innerHTML = "Instance terminated successfully.";
+                alert.textContent = "Instance terminated successfully.";
                 hideChallengeUpdate();
                 toggleChallengeCreate();
             }
         })
         .catch(error => {
             console.error("[Container] Stop error:", error);
-            alert.innerHTML = "Error stopping container.";
+            alert.textContent = "Error stopping container.";
             alert.classList.add("alert-danger");
         })
         .finally(enableButtons);
@@ -392,9 +392,9 @@ function container_restart(challenge_id) {
             return data;
         })
         .then(data => {
-            alert.innerHTML = ""; // Remove spinner
+            alert.textContent = ""; // Remove spinner
             if (data.error || !data.connection || !data.expires_at) {
-                alert.innerHTML = data.error || "Invalid server response. Please try again.";
+                alert.textContent = data.error || "Invalid server response. Please try again.";
                 alert.classList.add("alert-danger");
                 toggleChallengeCreate();
             } else {
@@ -412,7 +412,7 @@ function container_restart(challenge_id) {
         })
         .catch(error => {
             console.error("[Container] Restart error:", error);
-            alert.innerHTML = error && error.message ? error.message : "Error restarting container.";
+            alert.textContent = error && error.message ? error.message : "Error restarting container.";
             alert.classList.add("alert-danger");
             toggleChallengeCreate();
         })
@@ -494,6 +494,12 @@ function container_restart(challenge_id) {
             }
 
             // console.log("[Container] Using challenge ID:", challengeId);
+
+            // Only ever a number in the generated onclick handlers below
+            challengeId = parseInt(challengeId, 10);
+            if (!Number.isInteger(challengeId)) {
+                return false;
+            }
 
             // Create container UI
             const containerDiv = document.createElement('div');
@@ -619,6 +625,59 @@ function makeCopyable(element, textToCopy) {
     return button;
 }
 
+// One row per labelled endpoint, in the order the admin listed them:
+// "label" badge, then an "open" link for http/https or a copyable command
+// for ssh ("ssh user@host -p PORT") and tcp ("nc host port").
+// Built with textContent / DOM properties only.
+function renderEndpoints(endpoints, parent) {
+    const list = document.createElement('div');
+    list.className = 'container-endpoints';
+    list.style.textAlign = 'left';
+    list.style.display = 'inline-block';
+
+    endpoints.forEach(function (ep) {
+        if (!ep || typeof ep !== 'object') return;
+        const row = document.createElement('div');
+        row.className = 'container-endpoint';
+        row.style.margin = '0.3em 0';
+
+        const badge = document.createElement('span');
+        badge.className = 'badge bg-secondary badge-secondary';
+        badge.style.marginRight = '0.5em';
+        badge.style.minWidth = '5em';
+        badge.style.display = 'inline-block';
+        badge.textContent = String(ep.label || ep.protocol || 'port').replace(/_/g, ' ');
+        badge.title = String(ep.protocol || '');
+        row.append(badge);
+
+        const url = typeof ep.url === 'string' ? ep.url : '';
+        if ((ep.protocol === 'http' || ep.protocol === 'https') && /^https?:\/\//i.test(url)) {
+            const link = document.createElement('a');
+            link.href = url;
+            link.textContent = url;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            row.append(link);
+            makeCopyable(link, url);
+        } else {
+            const code = document.createElement('code');
+            code.textContent = String(ep.command || url || ((ep.host || '') + ':' + (ep.port || '')));
+            row.append(code);
+            makeCopyable(code);
+        }
+        list.append(row);
+    });
+    parent.append(list);
+}
+
+function appendConnectionNote(connection, parent) {
+    if (!connection.info) return;
+    if (parent.lastChild && parent.lastChild.tagName != 'BR') parent.append(document.createElement('br'));
+    const info = document.createElement('small');
+    info.textContent = connection.info;
+    parent.append(info);
+}
+
 function renderConnectionInfo(connection, parent) {
     if (!connection || typeof connection !== "object") {
         let info = document.createElement('small');
@@ -627,6 +686,15 @@ function renderConnectionInfo(connection, parent) {
         return;
     }
 
+    // Labelled endpoints (current servers)
+    if (Array.isArray(connection.endpoints) && connection.endpoints.length > 0) {
+        renderEndpoints(connection.endpoints, parent);
+        appendConnectionNote(connection, parent);
+        return;
+    }
+
+    // Below: instances started before labelled ports existed
+
     // Prioritize URL List (Multi-port Subdomain)
     if (connection.type == "url_list" && connection.urls) {
         connection.urls.forEach(function (item) {
@@ -634,8 +702,10 @@ function renderConnectionInfo(connection, parent) {
             link.href = item.url;
             link.textContent = item.url;
             link.target = '_blank';
+            link.rel = 'noopener noreferrer';
             parent.append(link, document.createElement('br'));
         });
+        appendConnectionNote(connection, parent);
         return; // Stop here if handled
     }
 
@@ -723,10 +793,5 @@ function renderConnectionInfo(connection, parent) {
     }
 
     // Append info text if available
-    if (connection.info) {
-        if (parent.lastChild.tagName != 'BR') parent.append(document.createElement('br'));
-        let info = document.createElement('small');
-        info.textContent = connection.info;
-        parent.append(info);
-    }
+    appendConnectionNote(connection, parent);
 }

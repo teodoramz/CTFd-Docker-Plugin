@@ -101,27 +101,41 @@
     <label>
         Connect type<br>
         <small class="form-text text-muted">
-            Connect via Web, TCP, or SSH
+            Default protocol for ports written without one (and how older instances are shown)
         </small>
     </label>
     <select class="form-control" name="connection_type">
         <option value="http">Web (HTTP)</option>
         <option value="tcp">TCP (Netcat)</option>
         <option value="ssh">TCP (SSH)</option>
+        <option value="https">Web (HTTPS)</option>
     </select>
 </div>
 
 <div class="form-group">
 	<label>
-		Internal Port(s)<br>
+		Ports<br>
 		<small class="form-text text-muted">
-			Internal container ports to expose (comma separated, e.g. "80,22")
+			<code>label:port:protocol</code>, comma separated, in the order players should see them,
+			e.g. <code>terminal:7681:http, ssh:22:ssh, web:80:http</code>. Protocols: http, https, ssh, tcp.
+			Labels: up to 20 letters, digits, <code>-</code> or <code>_</code> (players see <code>_</code> as a space).
+			Plain <code>80,22</code> still works: labels and protocols are then filled in from the port
+			(22 ssh, 80 http, 443 https) or the connect type.
 		</small>
 	</label>
-	<input type="text" class="form-control" name="internal_ports" placeholder="80,22"
-		oninput="document.getElementById('internal_port_hidden').value = this.value.split(',')[0].trim() || '22'"
-		required>
-	<input type="hidden" name="internal_port" id="internal_port_hidden" value="22">
+	<input type="text" class="form-control" name="port_spec" placeholder="web:80:http, ssh:22:ssh"
+		autocomplete="off" spellcheck="false" maxlength="400" required>
+</div>
+
+<div class="form-group">
+	<label>
+		SSH Username (Optional)<br>
+		<small class="form-text text-muted">
+			User in the <code>ssh user@host -p PORT</code> command shown for ssh ports. Default: <code>ctf</code>.
+		</small>
+	</label>
+	<input type="text" class="form-control" name="ssh_username" placeholder="ctf" maxlength="32"
+		autocomplete="off" spellcheck="false">
 </div>
 
 <div class="form-group">
@@ -140,7 +154,7 @@
 		<small class="form-text text-muted">
 			Define multiple services that start together per instance (subset: image, command,
 			environment, ports, cap_add, depends_on). Services reach each other by name on a
-			dedicated network. When set, the Image/Port fields above are ignored.
+			dedicated network. When set, the Image/Ports fields above are ignored: label ports in the compose file instead, e.g. <code>ports: ["web:80:http", "ssh:22:ssh"]</code>.
 		</small>
 	</label>
 	<textarea class="form-control" name="compose_yaml" rows="8" style="font-family: monospace;"

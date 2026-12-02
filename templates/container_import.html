@@ -28,6 +28,11 @@
 						<input type="file" class="form-control-file" id="csv-file" name="file" accept=".csv" required>
 						<small class="form-text text-muted">
 							CSV file with challenge data
+							(<a href="{{ url_for('containers_admin.download_template') }}">download a template</a>).
+							Ports go in the <code>port_spec</code> column as <code>label:port:protocol</code>,
+							comma separated and quoted, e.g. <code>"terminal:7681:http, ssh:22:ssh"</code>;
+							<code>ssh_username</code> sets the user shown in ssh commands (default <code>ctf</code>).
+							Older files with <code>internal_ports</code> / <code>internal_port</code> still work.
 						</small>
 					</div>
 
@@ -154,7 +159,6 @@
 
 			// Container-specific fields
 			image: data.image,
-			internal_port: intOr(data.internal_port, 22),
 			command: data.command || '',
 			connection_type: data.connection_type || 'ssh',
 			connection_info: data.connection_info || '',
@@ -166,12 +170,14 @@
 			random_flag_length: flag.length
 		};
 
-		// Multiple internal ports (comma separated, e.g. "80,22")
-		if (data.internal_ports) {
-			challengeData.internal_ports = data.internal_ports;
-			const firstPort = parseInt(data.internal_ports.split(',')[0]);
-			if (firstPort) challengeData.internal_port = firstPort;
-		}
+		// Ports: "label:port:protocol, ..." in port_spec (quote the cell, it
+		// contains commas). Older files with internal_ports ("80,22") or a
+		// single internal_port still work. The server validates and derives
+		// internal_port/internal_ports itself.
+		if (data.port_spec) challengeData.port_spec = data.port_spec;
+		if (data.internal_ports) challengeData.internal_ports = data.internal_ports;
+		if (data.internal_port) challengeData.internal_port = data.internal_port;
+		if (data.ssh_username) challengeData.ssh_username = data.ssh_username;
 
 		// Security capabilities (accept "," or ";" as separator, normalize to upper-case)
 		if (data.capabilities) {
@@ -227,8 +233,14 @@
 		});
 
 		if (!response.ok) {
-			const error = await response.json();
-			throw new Error(error.message || 'Failed to create challenge');
+			let message = 'HTTP ' + response.status;
+			try {
+				const error = await response.json();
+				// CTFd answers {"errors": {"": ["Ports: ..."]}} for refused challenges
+				const errs = error.errors ? Object.values(error.errors).flat() : [];
+				message = errs.length ? errs.join('; ') : (error.message || message);
+			} catch (e) { /* not JSON */ }
+			throw new Error(message);
 		}
 
 		return await response.json();

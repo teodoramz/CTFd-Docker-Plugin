@@ -242,9 +242,10 @@ class ContainerService:
         if challenge.flag_mode == 'random':
             self.flag_service.create_flag_record(instance, challenge, account_id, flag_plaintext)
         
-        # 7. Audit log
+        # 7. Audit log (committed with the instance just below)
         self._create_audit_log(
             'instance_created',
+            commit=False,
             instance_id=instance.id,
             challenge_id=challenge_id,
             account_id=account_id,
@@ -1079,6 +1080,10 @@ class ContainerService:
                         instance_id=instance.id,
                         flag_status='invalidated'
                     ).delete()
+                    # Keep the audit trail: detach entries instead of letting the
+                    # foreign key cascade delete them with the instance
+                    ContainerAuditLog.query.filter_by(instance_id=instance.id).update(
+                        {'instance_id': None}, synchronize_session=False)
                     
                     db.session.delete(instance)
                     db.session.commit()
@@ -1123,8 +1128,12 @@ class ContainerService:
         except Exception as e:
             logger.warning(f"Infra check (ports) failed: {e}")
 
-    def _create_audit_log(self, event_type, **kwargs):
-        """Create audit log entry"""
+    def _create_audit_log(self, event_type, commit=True, **kwargs):
+        """
+        Create audit log entry. Committed right away by default: several
+        callers add the entry after their own last commit, and an entry that
+        is only added to the session is lost when the request ends.
+        """
         log = ContainerAuditLog(
             event_type=event_type,
             ip_address=request.remote_addr if request else None,
@@ -1132,3 +1141,9 @@ class ContainerService:
             **kwargs
         )
         db.session.add(log)
+        if commit:
+            try:
+                db.session.commit()
+            except Exception as e:
+                db.session.rollback()
+                logger.warning(f"Could not write audit entry {event_type}: {e}")

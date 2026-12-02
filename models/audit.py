@@ -24,7 +24,10 @@ class ContainerAuditLog(db.Model):
     # Context
     instance_id = db.Column(
         db.Integer, 
-        db.ForeignKey('container_instances.id', ondelete='CASCADE')
+        # SET NULL: audit entries outlive the instance rows that are pruned
+        # after 24 h (existing tables keep CASCADE; cleanup_old_instances
+        # detaches the entries first either way)
+        db.ForeignKey('container_instances.id', ondelete='SET NULL')
     )
     challenge_id = db.Column(db.Integer, index=True)
     account_id = db.Column(db.Integer, index=True)

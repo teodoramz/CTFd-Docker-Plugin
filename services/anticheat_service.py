@@ -8,7 +8,7 @@ from CTFd.models import db
 from ..models.flag import ContainerFlag, ContainerFlagAttempt
 from ..models.audit import ContainerAuditLog
 from .flag_service import FlagService
-from ..utils.flag_check import check_random, INCORRECT, EXPIRED, REUSE
+from ..utils.flag_check import check_random, check_static, INCORRECT, EXPIRED, REUSE
 from ..utils.cheat_policy import ACTION_LABELS, ban_targets, flag_fingerprint, parse_policy
 
 logger = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ class AntiCheatService:
         if challenge.flag_mode == 'static':
             static_flag = f"{challenge.flag_prefix}{challenge.flag_suffix}"
             
-            if submitted_flag == static_flag:
+            if check_static(submitted_flag, static_flag).is_correct:
                 # Correct static flag
                 attempt.is_correct = True
                 attempt.is_cheating = False

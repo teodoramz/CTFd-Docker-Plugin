@@ -110,3 +110,13 @@ def test_static_flags():
     assert check_static('CTF{a}', 'CTF{a}').is_correct
     assert not check_static('CTF{b}', 'CTF{a}').is_correct
     assert not check_static('', 'CTF{a}').is_correct
+
+
+def test_static_compare_is_constant_time(monkeypatch):
+    import hmac
+    calls = []
+    real = hmac.compare_digest
+    monkeypatch.setattr(hmac, 'compare_digest', lambda a, b: calls.append((a, b)) or real(a, b))
+    assert check_static('CTF{ü}', 'CTF{ü}').is_correct
+    assert calls == [('CTF{ü}'.encode(), 'CTF{ü}'.encode())]
+    assert not check_static(None, 'CTF{a}').is_correct

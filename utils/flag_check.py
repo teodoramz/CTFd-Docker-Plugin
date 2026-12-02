@@ -4,6 +4,7 @@ Flag verdicts for container challenges.
 The database lookups stay in services/anticheat_service.py; this module only
 decides what a submission means, so the rules can be tested on their own.
 """
+import hmac
 from collections import namedtuple
 
 #: is_correct / message are handed back to CTFd; is_cheating marks a
@@ -18,8 +19,11 @@ REUSE = 'reuse'
 
 
 def check_static(submitted: str, expected: str) -> Verdict:
-    """Verdict for a static-mode challenge (one flag for everybody)."""
-    if submitted == expected:
+    """
+    Verdict for a static-mode challenge (one flag for everybody), compared
+    in constant time so response timing does not leak a matching prefix.
+    """
+    if hmac.compare_digest(str(submitted or '').encode('utf-8'), str(expected or '').encode('utf-8')):
         return Verdict(True, "Correct", False, CORRECT)
     return Verdict(False, "Incorrect", False, INCORRECT)
 

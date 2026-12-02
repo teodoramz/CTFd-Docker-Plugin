@@ -293,7 +293,7 @@ class ContainerService:
             # Check if subdomain routing is enabled
             subdomain_enabled = ContainerConfig.get('subdomain_enabled', 'false').lower() == 'true'
             subdomain_base_domain = ContainerConfig.get('subdomain_base_domain', '')
-            subdomain_network = ContainerConfig.get('subdomain_network', 'ctfd-network')
+            subdomain_network = ContainerConfig.get('subdomain_network', 'ctfd-challenges')
             
             # Determine if this challenge should use subdomain routing
             # Only for HTTP/web challenges
@@ -343,7 +343,12 @@ class ContainerService:
                     
                     target_network = subdomain_network if use_subdomain else 'ctfd-isolated'
                     
-                    if not use_subdomain:
+                    if use_subdomain:
+                        # Traefik joins this network (docker-compose.*.yml);
+                        # create it if the admin has not, so the first
+                        # subdomain instance does not fail on a missing network
+                        self.docker.create_network(name=subdomain_network, driver='bridge')
+                    else:
                         # Ensure isolated network exists with ICC=False
                         self.docker.create_network(
                             name='ctfd-isolated',

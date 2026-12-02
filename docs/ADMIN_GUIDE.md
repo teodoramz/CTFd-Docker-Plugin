@@ -17,7 +17,8 @@ Operating the plugin before and during a CTF. For installation see the
 | Max Simultaneous Provisions (global) | How many containers the platform starts at once; extra requests get "try again in a few seconds". Protects the Docker host at CTF start | 4 |
 | Max Memory / Max CPU | Global resource defaults (per-challenge overrides win) | 512m / 0.5 |
 | Subdomain routing | Traefik-based per-challenge subdomains for web challenges — see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md) | off |
-| Discord Webhook | Receives cheat alerts, provisioning errors and infrastructure alerts; test buttons included | empty |
+| Discord Webhook | Receives cheat alerts, provisioning errors and infrastructure alerts; test buttons included. Must be an `https://discord.com/api/webhooks/...` URL | empty |
+| Auto-ban on Flag Reuse | `off`, `submitter` or `both` — see Cheat Log below | off |
 
 Settings apply immediately (no restart), except the Docker connection which
 reconnects on save. Every value is validated before anything is stored:
@@ -113,16 +114,23 @@ Event types:
 
 ## Cheat Log — `Admin → Containers → Cheat Logs`
 
-Fires when a random-mode flag belonging to another account is submitted.
-Both accounts (and, in team mode, all their members) are **banned
-automatically** and a Discord alert is sent. The submitter only sees
-"Incorrect". Review the log and unban via CTFd's user admin if a case turns
-out to be innocent. Export CSV available.
+Fires when a random-mode flag issued to another account **for the same
+challenge** is submitted (a flag of a different challenge is simply
+"Incorrect", whoever it belongs to). The submitter only sees "Incorrect";
+an audit entry and a Discord alert are written. Export CSV available.
+
+What else happens depends on **Auto-ban on Flag Reuse** in Settings:
+
+| Value | Effect |
+|-------|--------|
+| `off` (default) | Nothing else; review the log and ban via CTFd's admin if warranted |
+| `submitter` | The submitting account is banned (in team mode: the team and all its members) |
+| `both` | Submitter and flag owner are banned, as in earlier versions |
 
 ## Notifications
 
 With a Discord webhook configured you receive:
-- **Cheat detected** — who, which challenge, which flag, whose flag it was
+- **Flag reuse detected** — submitter, flag owner, challenge, a `sha256:` prefix of the flag (matching the audit log; the flag itself is never sent) and the action taken
 - **Container provisioning errors**
 - **Infrastructure alerts** (checked every minute, max one per type per
   15 min): Docker daemon unreachable · port pool ≤ 5% free

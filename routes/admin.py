@@ -215,6 +215,7 @@ def settings():
         'container_max_concurrent_count': ContainerConfig.get('container_max_concurrent_count', '3'),
         'max_concurrent_provisions': ContainerConfig.get('max_concurrent_provisions', '4'),
         'container_discord_webhook_url': ContainerConfig.get('container_discord_webhook_url', ''),
+        'cheat_autoban': ContainerConfig.get('cheat_autoban', 'off'),
     }
     
     # Get Docker status
@@ -968,9 +969,15 @@ def test_notification():
         if not notification_service:
              return jsonify({'error': 'Notification service not available'}), 500
         
-        data = request.get_json()
+        from ..utils.validation import validate_discord_webhook
+        data = request.get_json() or {}
         type = data.get('type', 'connection')
-        url = data.get('url')
+        try:
+            # Only Discord webhook URLs: this endpoint must not become a way
+            # to make the server POST to arbitrary internal addresses
+            url = validate_discord_webhook(data.get('url')) or None
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
         
         success = False
         if type == 'connection':

@@ -195,6 +195,19 @@
 			</div>
 
 			<div class="form-group">
+				<label for="cheat_autoban">Auto-ban on Flag Reuse</label>
+				<select class="form-control" name="cheat_autoban" id="cheat_autoban">
+					<option value="off" {{ 'selected' if settings.cheat_autoban not in ('submitter', 'both') else '' }}>Off - log, audit and alert only (recommended)</option>
+					<option value="submitter" {{ 'selected' if settings.cheat_autoban == 'submitter' else '' }}>Ban the submitting account</option>
+					<option value="both" {{ 'selected' if settings.cheat_autoban == 'both' else '' }}>Ban the submitter and the flag owner</option>
+				</select>
+				<small class="form-text text-muted">
+					What happens when an account submits a random flag issued to another account. Detections
+					always appear under Cheats and in the audit log; alerts never contain the flag itself.
+				</small>
+			</div>
+
+			<div class="form-group">
 				<label for="container_discord_webhook_url">Discord Webhook URL</label>
 				<input class="form-control" type="text" name="container_discord_webhook_url"
 					id="container_discord_webhook_url" placeholder="https://discord.com/api/webhooks/..."

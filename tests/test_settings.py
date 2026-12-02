@@ -55,3 +55,9 @@ def test_booleans_and_subdomain():
                           CURRENT)['subdomain_enabled'] == 'true'
     with pytest.raises(ValueError, match='base domain'):
         clean_settings({'subdomain_enabled': 'true'}, CURRENT)
+
+
+def test_cheat_autoban_setting():
+    assert clean_settings({'cheat_autoban': 'Both'}, CURRENT) == {'cheat_autoban': 'both'}
+    with pytest.raises(ValueError):
+        clean_settings({'cheat_autoban': 'yes'}, CURRENT)

@@ -157,8 +157,11 @@ instance is closed immediately so the player can fetch a fresh one.
   (a collision would otherwise trip the anti-cheat against an innocent team).
 - Validation hashes the submission and looks it up in `container_flags`:
   - owner's own active flag → solve (instance auto-stops)
-  - another account's flag → **cheat**: both accounts (and all team members
-    in team mode) are banned, audit entry + Discord alert fire
+  - another account's flag for the same challenge → **cheat**: audit entry +
+    Discord alert (without the flag); bans only if `cheat_autoban` is
+    `submitter` or `both`
+  - any flag of a different challenge → "Incorrect" (lookup is scoped to the
+    submitted challenge)
   - invalidated flag (expired instance) → "This flag has expired"
 - On non-solved stops the temporary flag row is deleted, so a fresh instance
   (or Restart) issues a new flag.

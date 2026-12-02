@@ -64,19 +64,24 @@ class NotificationService:
             logger.error(f"Failed to send Discord notification: {e}")
             return False
 
-    def notify_cheat(self, user, challenge, flag, owner):
-        """Send cheat detection alert"""
+    def notify_cheat(self, submitter, owner, challenge, flag_ref, action):
+        """
+        Send cheat detection alert. The flag itself is never sent: Discord
+        channels are wider audiences than the CTFd admin panel, and the flag
+        may still be valid. flag_ref is a short hash prefix that matches the
+        audit log entry.
+        """
         fields = [
-            {"name": "User", "value": user.name if user else "Unknown", "inline": True},
-            {"name": "Challenge", "value": challenge.name if challenge else "Unknown", "inline": True},
-            {"name": "Flag Submitted", "value": f"`{flag}`", "inline": False},
-            {"name": "Original Owner", "value": owner.name if owner else "Unknown", "inline": True},
-            {"name": "Action Taken", "value": "User & Owner Banned", "inline": False}
+            {"name": "Submitted by", "value": str(submitter)[:100], "inline": True},
+            {"name": "Flag owner", "value": str(owner)[:100], "inline": True},
+            {"name": "Challenge", "value": str(challenge)[:100], "inline": True},
+            {"name": "Flag", "value": f"`{flag_ref}`", "inline": True},
+            {"name": "Action taken", "value": action, "inline": False}
         ]
         
         return self.send_alert(
-            title="🚨 Cheating Detected!",
-            message="A user submitted a flag belonging to another team/user.",
+            title="🚨 Flag reuse detected",
+            message="An account submitted a random flag that was issued to another account.",
             color=0xff0000, # Red
             fields=fields
         )
@@ -109,11 +114,11 @@ class NotificationService:
         """Send a demo cheat alert"""
         url_to_use = webhook_url or self._get_webhook_url()
         fields = [
-            {"name": "User", "value": "demo_hacker", "inline": True},
+            {"name": "Submitted by", "value": "demo_hacker", "inline": True},
+            {"name": "Flag owner", "value": "innocent_victim", "inline": True},
             {"name": "Challenge", "value": "Demo Challenge", "inline": True},
-            {"name": "Flag Submitted", "value": "`CTF{demo_flag_hash}`", "inline": False},
-            {"name": "Original Owner", "value": "innocent_victim", "inline": True},
-            {"name": "Action Taken", "value": "User & Owner Banned", "inline": False}
+            {"name": "Flag", "value": "`sha256:0123456789ab`", "inline": True},
+            {"name": "Action taken", "value": "Logged only (auto-ban off)", "inline": False}
         ]
         return self._send_raw(
             url_to_use,

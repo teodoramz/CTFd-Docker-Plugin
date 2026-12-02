@@ -7,6 +7,7 @@ stored value. The SSH private key is not a setting: it is written to disk by
 the route and never stored in the database.
 """
 from . import validation as v
+from .cheat_policy import validate_policy
 
 
 def _bool(value, field):
@@ -48,6 +49,7 @@ FIELDS = {
     'max_concurrent_provisions': ('Max simultaneous provisions',
                                   lambda x, f: str(v.validate_int(x, f, 1, 1000))),
     'container_discord_webhook_url': ('Discord webhook', lambda x, f: v.validate_discord_webhook(x)),
+    'cheat_autoban': ('Auto-ban on flag reuse', lambda x, f: validate_policy(x)),
 }
 
 #: Sent by the settings form but handled outside the key/value store.

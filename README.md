@@ -36,8 +36,8 @@ A comprehensive CTFd plugin that enables dynamic Docker container challenges wit
 - **Network Isolation**: Hybrid strategy (see Security Considerations below)
 
 ### Anti-Cheat System
-- **Flag Reuse Detection**: Automatically detects when teams share flags
-- **Instant Ban**: Both flag owner and submitter get banned immediately
+- **Flag Reuse Detection**: Automatically detects when teams share flags (per challenge: a flag pasted into the wrong challenge is just "Incorrect")
+- **Optional Auto-Ban**: Off by default (log, audit and alert only); can ban the submitter, or the submitter and the flag owner
 - **Audit Logging**: Complete trail of all container and flag activities, browsable in the admin panel with filters and CSV export
 - **Cheat Dashboard**: Admin view of all detected cheating attempts, with CSV export
 
@@ -356,7 +356,7 @@ Shows all detected flag-sharing attempts with:
 - Flag hash
 - Original owner
 - Second submitter
-- Automatic ban status
+- Whether an account was banned (only when auto-ban is enabled)
 - **Export CSV** button
 
 ### Audit Log

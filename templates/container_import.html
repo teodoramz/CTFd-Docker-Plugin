@@ -28,6 +28,11 @@
 						<input type="file" class="form-control-file" id="csv-file" name="file" accept=".csv" required>
 						<small class="form-text text-muted">
 							CSV file with challenge data
+							(<a href="{{ url_for('containers_admin.download_template') }}">download a template</a>).
+							Ports go in the <code>port_spec</code> column as <code>label:port:protocol</code>,
+							comma separated and quoted, e.g. <code>"terminal:7681:http, ssh:22:ssh"</code>;
+							<code>ssh_username</code> sets the user shown in ssh commands (default <code>ctf</code>).
+							Older files with <code>internal_ports</code> / <code>internal_port</code> still work.
 						</small>
 					</div>
 
@@ -103,37 +108,20 @@
 		return rows;
 	}
 
+	// Integer cell: empty or unparsable -> default; a real 0 stays 0
+	// (parseInt(x) || default turned decay 0 into 20).
+	function intOr(value, fallback) {
+		if (value === undefined || value === null || String(value).trim() === '') return fallback;
+		const n = parseInt(value, 10);
+		return Number.isNaN(n) ? fallback : n;
+	}
+
 	function parseBool(value) {
 		return ['true', '1', 'yes'].includes(String(value).trim().toLowerCase());
 	}
 
-	// Parse flag pattern
-	function parseFlagPattern(pattern) {
-		if (!pattern) pattern = 'CTF{flag}';
-
-		const randomMatch = pattern.match(/<ran_(\d+)>/);
-		if (randomMatch) {
-			const length = parseInt(randomMatch[1]);
-			const parts = pattern.split(randomMatch[0]);
-			return {
-				mode: 'random',
-				prefix: parts[0] || 'CTF{',
-				suffix: parts[1] || '}',
-				length: length
-			};
-		}
-
-		return {
-			mode: 'static',
-			prefix: pattern,
-			suffix: '',
-			length: 0
-		};
-	}
-
 	// Create challenge via CTFd API
 	async function createChallenge(data) {
-		const flag = parseFlagPattern(data.flag_pattern);
 		const scoringType = (data.scoring_type || 'standard').toLowerCase();
 
 		// Build challenge data for container type
@@ -146,24 +134,23 @@
 
 			// Container-specific fields
 			image: data.image,
-			internal_port: parseInt(data.internal_port) || 22,
 			command: data.command || '',
 			connection_type: data.connection_type || 'ssh',
 			connection_info: data.connection_info || '',
 
-			// Flag fields
-			flag_mode: flag.mode,
-			flag_prefix: flag.prefix,
-			flag_suffix: flag.suffix,
-			random_flag_length: flag.length
+			// Flag: "CTF{static}" or "CTF{prefix_<ran_16>}", parsed and
+			// validated by the server
+			flag_pattern: data.flag_pattern || ''
 		};
 
-		// Multiple internal ports (comma separated, e.g. "80,22")
-		if (data.internal_ports) {
-			challengeData.internal_ports = data.internal_ports;
-			const firstPort = parseInt(data.internal_ports.split(',')[0]);
-			if (firstPort) challengeData.internal_port = firstPort;
-		}
+		// Ports: "label:port:protocol, ..." in port_spec (quote the cell, it
+		// contains commas). Older files with internal_ports ("80,22") or a
+		// single internal_port still work. The server validates and derives
+		// internal_port/internal_ports itself.
+		if (data.port_spec) challengeData.port_spec = data.port_spec;
+		if (data.internal_ports) challengeData.internal_ports = data.internal_ports;
+		if (data.internal_port) challengeData.internal_port = data.internal_port;
+		if (data.ssh_username) challengeData.ssh_username = data.ssh_username;
 
 		// Security capabilities (accept "," or ";" as separator, normalize to upper-case)
 		if (data.capabilities) {
@@ -181,7 +168,7 @@
 			challengeData.no_new_privileges = parseBool(data.no_new_privileges);
 		}
 		if (data.pids_limit) {
-			challengeData.pids_limit = parseInt(data.pids_limit) || 100;
+			challengeData.pids_limit = intOr(data.pids_limit, 100);
 		}
 
 		// Per-challenge resource overrides (empty = global defaults)
@@ -199,13 +186,13 @@
 
 		// Scoring
 		if (scoringType === 'dynamic') {
-			challengeData.initial = parseInt(data.initial) || 500;
-			challengeData.decay = parseInt(data.decay) || 20;
-			challengeData.minimum = parseInt(data.minimum) || 100;
+			challengeData.initial = intOr(data.initial, 500);
+			challengeData.decay = intOr(data.decay, 20);
+			challengeData.minimum = intOr(data.minimum, 100);
 			challengeData.decay_function = data.decay_function || 'logarithmic';
 			challengeData.value = challengeData.initial;
 		} else {
-			challengeData.value = parseInt(data.value) || 100;
+			challengeData.value = intOr(data.value, 100);
 		}
 
 		// Call CTFd API
@@ -219,8 +206,14 @@
 		});
 
 		if (!response.ok) {
-			const error = await response.json();
-			throw new Error(error.message || 'Failed to create challenge');
+			let message = 'HTTP ' + response.status;
+			try {
+				const error = await response.json();
+				// CTFd answers {"errors": {"": ["Ports: ..."]}} for refused challenges
+				const errs = error.errors ? Object.values(error.errors).flat() : [];
+				message = errs.length ? errs.join('; ') : (error.message || message);
+			} catch (e) { /* not JSON */ }
+			throw new Error(message);
 		}
 
 		return await response.json();
@@ -282,21 +275,33 @@
 				}
 			}
 
-			// Show results
+			// Show results (built with textContent: row names and server
+			// error messages must not be parsed as HTML)
 			progressDiv.style.display = 'none';
-			let html = `<div class="alert alert-success">
-			<strong>Success!</strong> Created ${created} of ${rows.length} challenge(s).
-		</div>`;
+			resultDiv.textContent = '';
+			const ok = document.createElement('div');
+			ok.className = errors.length === 0 ? 'alert alert-success' : 'alert alert-info';
+			const strong = document.createElement('strong');
+			strong.textContent = errors.length === 0 ? 'Success! ' : 'Done. ';
+			ok.appendChild(strong);
+			ok.appendChild(document.createTextNode(`Created ${created} of ${rows.length} challenge(s).`));
+			resultDiv.appendChild(ok);
 
 			if (errors.length > 0) {
-				html += '<div class="alert alert-warning"><strong>Errors:</strong><ul>';
+				const warn = document.createElement('div');
+				warn.className = 'alert alert-warning';
+				const title = document.createElement('strong');
+				title.textContent = 'Errors:';
+				warn.appendChild(title);
+				const list = document.createElement('ul');
 				errors.forEach(err => {
-					html += `<li>${err}</li>`;
+					const li = document.createElement('li');
+					li.textContent = err;
+					list.appendChild(li);
 				});
-				html += '</ul></div>';
+				warn.appendChild(list);
+				resultDiv.appendChild(warn);
 			}
-
-			resultDiv.innerHTML = html;
 
 			// Redirect after 3 seconds if all successful
 			if (errors.length === 0) {
@@ -307,9 +312,14 @@
 
 		} catch (error) {
 			progressDiv.style.display = 'none';
-			resultDiv.innerHTML = `<div class="alert alert-danger">
-			<strong>Error:</strong> ${error.message}
-		</div>`;
+			resultDiv.textContent = '';
+			const box = document.createElement('div');
+			box.className = 'alert alert-danger';
+			const label = document.createElement('strong');
+			label.textContent = 'Error: ';
+			box.appendChild(label);
+			box.appendChild(document.createTextNode(error.message));
+			resultDiv.appendChild(box);
 		} finally {
 			importBtn.disabled = false;
 			importBtn.innerHTML = '<i class="fas fa-upload"></i> Import Challenges';

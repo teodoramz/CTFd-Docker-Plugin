@@ -1,0 +1,52 @@
+# Development CTFd for the containers plugin (compose project "plugindev").
+# Secrets live in .env (compose variables) and secrets/ (admin login); both are
+# generated locally by setup scripts and never committed anywhere.
+name: plugindev
+
+services:
+  ctfd:
+    build: .
+    image: plugindev-ctfd:3.8.9
+    restart: unless-stopped
+    ports:
+      - "8100:8000"
+    environment:
+      - SECRET_KEY=${CTFD_SECRET_KEY}
+      - DATABASE_URL=mysql+pymysql://ctfd:${DB_PASSWORD}@db/ctfd
+      - REDIS_URL=redis://cache:6379
+      - UPLOAD_FOLDER=/var/uploads
+      - LOG_FOLDER=/var/log/CTFd
+      - WORKERS=1
+      - ACCESS_LOG=-
+      - ERROR_LOG=-
+    group_add:
+      - "${DOCKER_GID}"
+    volumes:
+      - ./plugin:/opt/CTFd/CTFd/plugins/containers
+      - ./data/uploads:/var/uploads
+      - ./data/logs:/var/log/CTFd
+      - ./data/ctfd-ssh:/home/ctfd/.ssh
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - db
+      - cache
+
+  db:
+    image: mariadb:10.11
+    restart: unless-stopped
+    environment:
+      - MARIADB_ROOT_PASSWORD=${DB_ROOT_PASSWORD}
+      - MARIADB_USER=ctfd
+      - MARIADB_PASSWORD=${DB_PASSWORD}
+      - MARIADB_DATABASE=ctfd
+      - MARIADB_AUTO_UPGRADE=1
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+    command: [mysqld, --character-set-server=utf8mb4, --collation-server=utf8mb4_unicode_ci, --wait_timeout=28800, --log-warnings=0]
+
+  cache:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - ./data/redis:/data
+    command: redis-server --notify-keyspace-events Ex --appendonly yes

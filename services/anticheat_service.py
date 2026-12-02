@@ -8,6 +8,8 @@ from CTFd.models import db
 from ..models.flag import ContainerFlag, ContainerFlagAttempt
 from ..models.audit import ContainerAuditLog
 from .flag_service import FlagService
+from ..utils.flag_check import check_random, check_static, INCORRECT, EXPIRED, REUSE
+from ..utils.cheat_policy import ACTION_LABELS, ban_targets, flag_fingerprint, parse_policy
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +67,7 @@ class AntiCheatService:
         if challenge.flag_mode == 'static':
             static_flag = f"{challenge.flag_prefix}{challenge.flag_suffix}"
             
-            if submitted_flag == static_flag:
+            if check_static(submitted_flag, static_flag).is_correct:
                 # Correct static flag
                 attempt.is_correct = True
                 attempt.is_cheating = False
@@ -98,74 +100,53 @@ class AntiCheatService:
                 logger.info(f"Account {account_id} submitted incorrect static flag for challenge {challenge_id}")
                 return (False, "Incorrect", False)
         
-        # RANDOM FLAG: Check in database
-        flag_record = ContainerFlag.query.filter_by(flag_hash=flag_hash).first()
-        
-        # Flag does not exist → wrong
-        if not flag_record:
+        # RANDOM FLAG: look the hash up among the flags issued for THIS
+        # challenge only. A flag issued for another challenge must never solve
+        # this one (and is not treated as reuse either).
+        def lookup(h, cid):
+            return ContainerFlag.query.filter_by(flag_hash=h, challenge_id=cid).first()
+
+        verdict, flag_record = check_random(flag_hash, challenge_id, account_id, lookup)
+
+        if verdict.kind in (INCORRECT, EXPIRED):
             attempt.is_correct = False
             attempt.is_cheating = False
             db.session.add(attempt)
             db.session.commit()
-            
-            logger.info(f"Account {account_id} submitted non-existent flag for challenge {challenge_id}")
-            return (False, "Incorrect", False)
-        
-        # 5. Flag invalidated → expired
-        if flag_record.flag_status == 'invalidated':
-            attempt.is_correct = False
-            attempt.is_cheating = False
-            db.session.add(attempt)
-            db.session.commit()
-            
-            logger.info(f"Account {account_id} submitted invalidated flag for challenge {challenge_id}")
-            return (False, "This flag has expired", False)
-        
-        # 6. Flag belongs to different account → CHEATING
-        if flag_record.account_id != account_id:
+
+            logger.info(f"Account {account_id} submitted a {verdict.kind} flag for challenge {challenge_id}")
+            return (False, verdict.message, False)
+
+        # Flag belongs to a different account → CHEATING
+        if verdict.kind == REUSE:
             attempt.is_correct = False
             attempt.is_cheating = True
             attempt.flag_owner_account_id = flag_record.account_id
             
-            # BAN cả 2 accounts (cheater và flag owner - possible collaborator)
             from CTFd.models import Teams, Users
             from CTFd.utils import get_config
-            
-            mode = get_config('user_mode')
-            is_team_mode = (mode == 'teams')
-            
-            if is_team_mode:
-                # Ban both teams and ALL members of both teams
-                cheater_team = Teams.query.get(account_id)
-                owner_team = Teams.query.get(flag_record.account_id)
-                
-                if cheater_team:
-                    cheater_team.banned = True
-                    # Ban tất cả users trong team
-                    cheater_members = Users.query.filter_by(team_id=account_id).all()
-                    for member in cheater_members:
+            from ..models.config import ContainerConfig
+
+            is_team_mode = get_config('user_mode') == 'teams'
+            Account = Teams if is_team_mode else Users
+            submitter = Account.query.get(account_id)
+            owner = Account.query.get(flag_record.account_id)
+
+            # Auto-ban is opt-in (setting "cheat_autoban"); by default the
+            # reuse is logged, audited and alerted, and admins decide.
+            policy = parse_policy(ContainerConfig.get('cheat_autoban', 'off'))
+            banned = []
+            for target_id in ban_targets(policy, account_id, flag_record.account_id):
+                target = submitter if target_id == account_id else owner
+                if not target:
+                    continue
+                target.banned = True
+                if is_team_mode:
+                    # A banned team's members must not keep playing
+                    for member in Users.query.filter_by(team_id=target_id).all():
                         member.banned = True
-                    logger.critical(f"BANNED team {account_id} ({cheater_team.name}) and {len(cheater_members)} members for flag reuse")
-                
-                if owner_team:
-                    owner_team.banned = True
-                    # Ban tất cả users trong team
-                    owner_members = Users.query.filter_by(team_id=flag_record.account_id).all()
-                    for member in owner_members:
-                        member.banned = True
-                    logger.critical(f"BANNED team {flag_record.account_id} ({owner_team.name}) and {len(owner_members)} members for possible flag sharing")
-            else:
-                # Ban cả 2 users
-                cheater_user = Users.query.get(account_id)
-                owner_user = Users.query.get(flag_record.account_id)
-                
-                if cheater_user:
-                    cheater_user.banned = True
-                    logger.critical(f"BANNED user {account_id} ({cheater_user.name}) for flag reuse")
-                
-                if owner_user:
-                    owner_user.banned = True
-                    logger.critical(f"BANNED user {flag_record.account_id} ({owner_user.name}) for possible flag sharing")
+                banned.append(target_id)
+                logger.critical(f"BANNED {'team' if is_team_mode else 'user'} {target_id} ({target.name}) for flag reuse on challenge {challenge_id}")
             
             # Audit log with critical severity
             audit_log = ContainerAuditLog(
@@ -178,7 +159,8 @@ class AntiCheatService:
                     'actual_owner_account_id': flag_record.account_id,
                     'flag_status': flag_record.flag_status,
                     'ip_address': ip_address,
-                    'action_taken': 'both_accounts_banned'
+                    'autoban_policy': policy,
+                    'banned_account_ids': banned,
                 },
                 severity='critical',
                 ip_address=ip_address,
@@ -191,16 +173,17 @@ class AntiCheatService:
             
             logger.warning(
                 f"CHEAT DETECTED: Account {account_id} submitted flag belonging to {flag_record.account_id} "
-                f"for challenge {challenge_id} - BOTH ACCOUNTS BANNED"
+                f"for challenge {challenge_id} - {ACTION_LABELS[policy]}"
             )
             
-            # Trigger Discord Notification
+            # Discord alert: names and a hash prefix only, never the flag itself
             if self.notification_service:
                 self.notification_service.notify_cheat(
-                    user=cheater_user if not is_team_mode else None, # Teams handled differently in notify but simplistic here
-                    challenge=challenge,
-                    flag=submitted_flag,
-                    owner=owner_user if not is_team_mode else None # Teams handled differently
+                    submitter=submitter.name if submitter else f'#{account_id}',
+                    owner=owner.name if owner else f'#{flag_record.account_id}',
+                    challenge=challenge.name,
+                    flag_ref=flag_fingerprint(flag_hash),
+                    action=ACTION_LABELS[policy],
                 )
             
             # Don't reveal to user that flag reuse was detected

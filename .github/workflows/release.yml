@@ -38,13 +38,18 @@ jobs:
           python-version: '3.11'
 
       - name: Compile Python sources
-        run: python -m compileall -q __init__.py migration.py models routes services
+        run: python -m compileall -q __init__.py migration.py models routes services utils
 
       - name: Syntax-check JavaScript assets
         run: |
           for f in assets/*.js; do
             node --check "$f"
           done
+
+      - name: Unit tests
+        run: |
+          python -m pip install --quiet 'pytest>=8,<9' 'pyyaml>=6.0,<7'
+          python -m pytest tests
 
       - name: Validate sample CSV
         run: |
@@ -66,6 +71,8 @@ jobs:
             --exclude '__pycache__' \
             --exclude '*.pyc' \
             --exclude 'RELEASE_NOTES.md' \
+            --exclude 'tests' \
+            --exclude '.pytest_cache' \
             ./ dist/containers/
           cd dist
           zip -qr containers.zip containers

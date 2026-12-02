@@ -88,6 +88,23 @@ class FlagService:
 
         return flag
     
+    def generate_unique_flag(self, challenge, account_id=None, attempts=20) -> str:
+        """
+        generate_flag(), redrawn while the hash is already taken. Flags of
+        stopped instances are kept (invalidated) for reuse detection, so with
+        a very short random part a new draw could hit an old one and violate
+        the unique index on flag_hash.
+        """
+        from ..models.flag import ContainerFlag
+        flag = self.generate_flag(challenge, account_id=account_id)
+        if challenge.flag_mode != 'random':
+            return flag
+        for _ in range(attempts):
+            if not ContainerFlag.query.filter_by(flag_hash=self.hash_flag(flag)).first():
+                return flag
+            flag = self.generate_flag(challenge, account_id=account_id)
+        raise Exception("Could not generate a unique flag - increase the challenge's random flag length")
+
     def encrypt_flag(self, flag: str) -> str:
         """
         Encrypt flag for storage

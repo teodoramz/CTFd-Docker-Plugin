@@ -1,6 +1,15 @@
-docker
-paramiko
-apscheduler
-cryptography
-openpyxl
-pyyaml
+# Dependencies of the containers plugin.
+#
+# CTFd's Docker image installs plugin requirements only while the image is
+# built; a bind-mounted plugin needs them baked into a derived image (see
+# README) or installed once with pip inside the container.
+#
+# Not listed on purpose: cryptography and requests. CTFd pins both and the
+# plugin only uses stable APIs of them (cryptography.fernet, requests.post);
+# listing them lets pip replace CTFd's pinned versions.
+#
+# Upper bounds are deliberate: test a new major version before allowing it.
+docker>=6.1,<8
+paramiko>=3.4,<6
+apscheduler>=3.10,<4
+pyyaml>=6.0,<7

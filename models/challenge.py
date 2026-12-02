@@ -23,6 +23,14 @@ class ContainerChallenge(Challenges):
     internal_ports = db.Column(db.Text, default="")  # Comma separated list of ports: "80,22"
     command = db.Column(db.Text, default="")
 
+    # Labelled ports, canonical "label:port:protocol, ..." (utils/ports.py).
+    # internal_ports/internal_port are kept as numbers-only mirrors of it.
+    # NULL on challenges created before labelled ports: derived from the
+    # legacy columns then.
+    port_spec = db.Column(db.Text, nullable=True)
+    # User shown in the ssh command of ssh endpoints (NULL = "ctf")
+    ssh_username = db.Column(db.String(64), nullable=True)
+
     # Multi-container mode: docker-compose subset (see services/compose_parser.py).
     # When set, it takes precedence over image/internal_port(s)/command.
     compose_yaml = db.Column(db.Text, nullable=True)
@@ -30,6 +38,23 @@ class ContainerChallenge(Challenges):
     def is_compose(self):
         """Challenge uses the multi-container (compose) mode"""
         return bool(self.compose_yaml and self.compose_yaml.strip())
+
+    def get_endpoints(self):
+        """
+        Labelled endpoints in admin order: [{'label', 'port', 'protocol'}]
+        (plus 'service' in compose mode). Raises PortSpecError /
+        ComposeValidationError on invalid stored data.
+        """
+        from ..utils.ports import challenge_endpoints
+        if self.is_compose():
+            from ..utils.compose import compose_endpoints, parse_compose
+            return compose_endpoints(parse_compose(self.compose_yaml), self.container_connection_type)
+        return challenge_endpoints(self.port_spec, self.internal_ports, self.internal_port,
+                                   self.container_connection_type)
+
+    def get_ssh_username(self):
+        from ..utils.ports import DEFAULT_SSH_USERNAME
+        return (self.ssh_username or '').strip() or DEFAULT_SSH_USERNAME
 
     capabilities = db.Column(db.Text, default="")
     drop_all_caps = db.Column(db.Boolean, default=True)
@@ -59,14 +84,34 @@ class ContainerChallenge(Challenges):
     max_renewals = db.Column(db.Integer, nullable=True)
     
     def get_timeout_minutes(self):
-        """Get timeout from global config"""
+        """
+        Instance lifetime from the global config. There is no "never
+        expires": values below 1 (older versions documented 0 as infinite,
+        but it made instances expire immediately) fall back to 60.
+        """
         from ..models.config import ContainerConfig
-        return int(ContainerConfig.get('default_timeout', '60'))
+        try:
+            minutes = int(ContainerConfig.get('default_timeout', '60'))
+        except (TypeError, ValueError):
+            minutes = 60
+        return minutes if minutes >= 1 else 60
     
+    def get_renew_minutes(self):
+        """Minutes one renewal adds (global setting, 1-1440, default 5)"""
+        from ..models.config import ContainerConfig
+        try:
+            minutes = int(ContainerConfig.get('renew_extension_minutes', '5'))
+        except (TypeError, ValueError):
+            minutes = 5
+        return minutes if 1 <= minutes <= 1440 else 5
+
     def get_max_renewals(self):
         """Get max renewals from global config"""
         from ..models.config import ContainerConfig
-        return int(ContainerConfig.get('max_renewals', '3'))
+        try:
+            return max(0, int(ContainerConfig.get('max_renewals', '3')))
+        except (TypeError, ValueError):
+            return 3
     
     def get_memory_limit(self):
         """Get memory limit: per-challenge override, else global config"""

@@ -4,6 +4,7 @@ Container Challenge Plugin
 Spawn Docker containers cho challenges với anti-cheat system
 """
 import math
+import os
 import logging
 from flask import Flask
 from CTFd.plugins import register_plugin_assets_directory, register_plugin_script
@@ -12,6 +13,15 @@ from CTFd.models import db, Solves
 from CTFd.utils.modes import get_model
 from CTFd.utils.user import get_current_user
 from CTFd.utils import get_config
+
+try:  # CTFd >= 3.7.7: shown to the admin as a form error
+    from CTFd.exceptions.challenges import ChallengeCreateException, ChallengeUpdateException
+except ImportError:  # older CTFd: still refuses the request, with a 500
+    class ChallengeCreateException(Exception):
+        pass
+
+    class ChallengeUpdateException(Exception):
+        pass
 
 # Import models
 from .models import (
@@ -35,6 +45,8 @@ from .services import (
 
 # Import routes
 from .routes import user_bp, admin_bp
+from .utils.ports import PortSpecError, challenge_port_fields
+from .utils.flag_pattern import FlagPatternError, flag_fields
 from .routes.user import set_services as set_user_services
 from .routes.admin import set_services as set_admin_services
 
@@ -102,9 +114,25 @@ class ContainerChallengeType(BaseChallenge):
         if 'no_new_privileges' in mapped_data:
             mapped_data['no_new_privileges'] = str(mapped_data['no_new_privileges']).lower() in ['true', '1', 'yes']
 
+        # Ports and SSH user are validated separately (labelled ports)
+        port_input = {k: mapped_data.pop(k) for k in ('port_spec', 'internal_ports', 'internal_port')
+                      if k in mapped_data}
+        ssh_username = mapped_data.pop('ssh_username', None)
+
+        # Flag: "flag_pattern" or the four stored-form fields, checked up front
+        try:
+            flags = flag_fields(mapped_data, {'flag_mode': 'static', 'flag_prefix': 'CTF{',
+                                              'flag_suffix': '}', 'random_flag_length': 16})
+        except FlagPatternError as e:
+            raise ChallengeCreateException(f'Flag: {e}')
+        mapped_data.pop('flag_pattern', None)
+        if flags is None:
+            raise ChallengeCreateException('Flag: a flag pattern is required, e.g. CTF{<ran_16>}')
+        mapped_data.update(flags)
+
         # Convert numeric fields (forms send strings; empty means "use default")
         int_fields = ('container_initial', 'container_minimum', 'container_decay',
-                      'internal_port', 'timeout_minutes', 'max_renewals',
+                      'timeout_minutes', 'max_renewals',
                       'random_flag_length', 'pids_limit', 'value')
         for key in int_fields:
             if key in mapped_data:
@@ -118,21 +146,34 @@ class ContainerChallengeType(BaseChallenge):
             else:
                 mapped_data['cpu_limit'] = float(mapped_data['cpu_limit'])
 
+        mapped_data['ssh_username'] = _clean_ssh_username(ssh_username, ChallengeCreateException)
+        connection_type = mapped_data.get('container_connection_type', 'ssh')
+
         # Multi-container mode: validate compose and derive fallback fields
         compose_yaml = str(mapped_data.get('compose_yaml') or '').strip()
         if compose_yaml:
-            from .services.compose_parser import parse_compose, get_entry_service
-            services = parse_compose(compose_yaml)  # raises with a readable message
+            from .utils.compose import ComposeValidationError, compose_endpoints, get_entry_service, parse_compose
+            try:
+                services = parse_compose(compose_yaml)
+                compose_endpoints(services, connection_type)  # labels must be unique
+            except ComposeValidationError as e:
+                raise ChallengeCreateException(f'Docker Compose: {e}')
             entry = get_entry_service(services)
-            # image/internal_port are informational in compose mode - fill
-            # them from the entry service so NOT NULL constraints hold
+            # image/internal_port are informational in compose mode (ports
+            # are labelled in the compose file) - fill them from the entry
+            # service so NOT NULL constraints hold
             if not mapped_data.get('image'):
                 mapped_data['image'] = entry['image']
-            if not mapped_data.get('internal_port'):
-                mapped_data['internal_port'] = entry['ports'][0]
+            mapped_data['internal_port'] = entry['ports'][0]
             mapped_data['compose_yaml'] = compose_yaml
         else:
             mapped_data.pop('compose_yaml', None)
+            # Labelled ports: "label:port:protocol, ..." (legacy "80,22" too)
+            try:
+                fields = challenge_port_fields(port_input or {'internal_port': 22}, connection_type)
+            except PortSpecError as e:
+                raise ChallengeCreateException(f'Ports: {e}')
+            mapped_data.update(fields)
         # ==========================================
         
         # Create challenge with mapped data
@@ -164,39 +205,32 @@ class ContainerChallengeType(BaseChallenge):
     @classmethod
     def read(cls, challenge):
         """
-        Read challenge data for frontend
-        
-        Args:
-            challenge: ContainerChallenge object
-        
-        Returns:
-            Challenge data dict
+        Read challenge data for the frontend.
+
+        CTFd serves this to players at GET /api/v1/challenges/<id>, so the
+        container settings (image, compose YAML, capabilities, limits, ...)
+        are only included for admins, who need them in the update form.
         """
-        data = {
-            "id": challenge.id,
-            "name": challenge.name,
-            "value": challenge.value,
-            "description": challenge.description,
-            "category": challenge.category,
-            "state": challenge.state,
-            "max_attempts": challenge.max_attempts,
-            "type": challenge.type,
-            "type_data": {
-                "id": cls.id,
-                "name": cls.name,
-                "templates": cls.templates,
-                "scripts": cls.scripts,
-            },
-            # Container specific
+        from CTFd.utils.user import is_admin
+        from .utils.payload import challenge_payload
+
+        base = super().read(challenge)
+        container = {
             "image": challenge.image,
             "internal_port": challenge.internal_port,
             "internal_ports": challenge.internal_ports,
+            "port_spec": challenge.port_spec,
+            "ssh_username": challenge.ssh_username,
+            "command": challenge.command,
             "compose_yaml": challenge.compose_yaml,
             "connection_type": challenge.container_connection_type,
             "connection_info": challenge.container_connection_info,
             "timeout_minutes": challenge.timeout_minutes,
             "max_renewals": challenge.max_renewals,
             "flag_mode": challenge.flag_mode,
+            "flag_prefix": challenge.flag_prefix,
+            "flag_suffix": challenge.flag_suffix,
+            "random_flag_length": challenge.random_flag_length,
             # Security capabilities (needed so the update form reflects saved values)
             "capabilities": challenge.capabilities,
             "drop_all_caps": challenge.drop_all_caps,
@@ -210,7 +244,7 @@ class ContainerChallengeType(BaseChallenge):
             "minimum": challenge.container_minimum,
             "decay": challenge.container_decay,
         }
-        return data
+        return challenge_payload(base, container, admin=is_admin())
     
     @classmethod
     def update(cls, challenge, request):
@@ -224,12 +258,53 @@ class ContainerChallengeType(BaseChallenge):
         Returns:
             Updated challenge
         """
-        data = request.form or request.get_json()
+        data = dict(request.form or request.get_json())
 
-        # Multi-container mode: validate the compose definition up front
-        if str(data.get('compose_yaml') or '').strip():
-            from .services.compose_parser import parse_compose
-            parse_compose(str(data['compose_yaml']))  # raises with a readable message
+        connection_type = data.get('connection_type') or challenge.container_connection_type
+        compose_yaml = (str(data['compose_yaml']).strip() if 'compose_yaml' in data
+                        else (challenge.compose_yaml or '').strip())
+
+        # Ports and SSH user: validated here, not by the generic loop below
+        port_input = {k: data.pop(k) for k in ('port_spec', 'internal_ports', 'internal_port')
+                      if k in data}
+        if 'ssh_username' in data:
+            challenge.ssh_username = _clean_ssh_username(data.pop('ssh_username'), ChallengeUpdateException)
+
+        # Flag settings: validated together, then applied
+        try:
+            flags = flag_fields(data, {'flag_mode': challenge.flag_mode,
+                                       'flag_prefix': challenge.flag_prefix,
+                                       'flag_suffix': challenge.flag_suffix,
+                                       'random_flag_length': challenge.random_flag_length})
+        except FlagPatternError as e:
+            raise ChallengeUpdateException(f'Flag: {e}')
+        for key in ('flag_pattern', 'flag_mode', 'flag_prefix', 'flag_suffix', 'random_flag_length'):
+            data.pop(key, None)
+        for key, value in (flags or {}).items():
+            setattr(challenge, key, value)
+
+        if compose_yaml:
+            # Multi-container mode: validate the compose definition up front
+            from .utils.compose import ComposeValidationError, compose_endpoints, get_entry_service, parse_compose
+            try:
+                services = parse_compose(compose_yaml)
+                compose_endpoints(services, connection_type)
+            except ComposeValidationError as e:
+                raise ChallengeUpdateException(f'Docker Compose: {e}')
+            challenge.internal_port = get_entry_service(services)['ports'][0]
+        elif port_input or 'compose_yaml' in data or 'connection_type' in data:
+            # Recompute (also when compose was just cleared, or when a legacy
+            # challenge without port_spec changes its connection type)
+            source = port_input or {'port_spec': challenge.port_spec,
+                                    'internal_ports': challenge.internal_ports,
+                                    'internal_port': challenge.internal_port}
+            try:
+                fields = challenge_port_fields(source, connection_type,
+                                               current_internal_port=challenge.internal_port)
+            except PortSpecError as e:
+                raise ChallengeUpdateException(f'Ports: {e}')
+            for key, value in (fields or {}).items():
+                setattr(challenge, key, value)
 
         # Field mapping from UI to DB attributes
         # Note: Some fields have `name=` in column definition for backward compatibility
@@ -251,7 +326,7 @@ class ContainerChallengeType(BaseChallenge):
             
             # Skip if empty, except fields where empty is a valid value
             # (e.g. clearing all extra capabilities must be possible)
-            clearable = ('capabilities', 'internal_ports', 'command', 'container_connection_info')
+            clearable = ('capabilities', 'command', 'container_connection_info')
             # Empty means "unset" for these (resource overrides fall back to
             # global config; clearing compose returns to single-image mode)
             nullable = ('memory_limit', 'cpu_limit', 'compose_yaml')
@@ -271,7 +346,7 @@ class ContainerChallengeType(BaseChallenge):
                 value = int(value)
             elif db_attr in ('cpu_limit',):
                 value = float(value)
-            elif db_attr in ('internal_port', 'timeout_minutes', 'max_renewals', 'random_flag_length', 'pids_limit'):
+            elif db_attr in ('timeout_minutes', 'max_renewals', 'random_flag_length', 'pids_limit'):
                 value = int(value)
             # Security capabilities should be stored as booleans
             elif db_attr in ('drop_all_caps', 'no_new_privileges'):
@@ -454,6 +529,18 @@ class ContainerChallengeType(BaseChallenge):
         return challenge
 
 
+def _clean_ssh_username(value, exception_class):
+    """Per-challenge SSH user for ssh endpoints; empty means the default ("ctf")."""
+    from .utils.validation import validate_ssh_user
+    value = str(value or '').strip()
+    if not value:
+        return None
+    try:
+        return validate_ssh_user(value)
+    except ValueError as e:
+        raise exception_class(f'SSH username: {e}')
+
+
 # Global service instances
 docker_service = None
 flag_service = None
@@ -462,6 +549,50 @@ anticheat_service = None
 port_manager = None
 redis_expiration_service = None
 notification_service = None
+
+
+def _restore_ssh_files():
+    """
+    Recreate the files docker-py needs for SSH mode from the stored settings.
+
+    The private key itself is only kept on disk (~/.ssh of the CTFd user,
+    which should be a volume). Keys stored in the database by older versions
+    are moved to disk once and removed from the database, so they no longer
+    end up in CTFd exports.
+    """
+    from .utils import ssh_files
+    from .utils.settings import ssh_settings
+    from .utils.validation import validate_private_key
+
+    try:
+        cfg = ContainerConfig.get_all()
+        hostname = (cfg.get('ssh_hostname') or '').strip()
+        legacy_key = (cfg.get('ssh_key_content') or '').strip()
+
+        if legacy_key and hostname:
+            path = ssh_files.key_path(ssh_files.host_alias(hostname))
+            if not os.path.exists(path):
+                ssh_files.write_key(path, validate_private_key(legacy_key))
+            ContainerConfig.delete('ssh_key_content')
+            logger.warning(f"Moved the Docker SSH key from the database to {path}")
+
+        if cfg.get('docker_type') != 'ssh' or not hostname:
+            return
+
+        host, port, user, known_hosts = ssh_settings(cfg)
+        alias, path = ssh_files.install(host, port, user, known_hosts)
+        expected = f'ssh://{alias}'
+        if cfg.get('docker_socket') != expected:
+            ContainerConfig.set('docker_socket', expected)
+        logger.info(f"SSH config for Docker host {host}:{port} written (key {path})")
+    except FileNotFoundError as e:
+        logger.error(
+            f"Docker SSH key missing at {e}. Mount a persistent volume on the CTFd "
+            f"user's ~/.ssh (/home/ctfd/.ssh) or paste the key again in "
+            f"Admin > Containers > Settings."
+        )
+    except Exception as e:
+        logger.error(f"Could not prepare SSH files for the Docker host: {e}")
 
 
 def load(app: Flask):
@@ -483,6 +614,9 @@ def load(app: Flask):
 
     # Initialize default config
     _initialize_default_config()
+
+    # Rewrite ~/.ssh/config + known_hosts for SSH mode (fresh container)
+    _restore_ssh_files()
     
     # Initialize services
     try:
@@ -602,7 +736,11 @@ def _ensure_schema():
     # Resolve table names from the models (ContainerChallenge maps to its own
     # joined-inheritance table, not to 'challenges')
     needed = {
-        ContainerChallenge.__table__.name: {'compose_yaml': 'TEXT'},
+        ContainerChallenge.__table__.name: {
+            'compose_yaml': 'TEXT',
+            'port_spec': 'TEXT',
+            'ssh_username': 'VARCHAR(64)',
+        },
         ContainerInstance.__table__.name: {'container_ids': 'JSON'},
     }
 
@@ -629,6 +767,7 @@ def _initialize_default_config():
         'port_range_end': '31000',
         'default_timeout': '60',
         'max_renewals': '3',
+        'renew_extension_minutes': '5',
         'max_memory': '512m',
         'max_cpu': '0.5',
     }

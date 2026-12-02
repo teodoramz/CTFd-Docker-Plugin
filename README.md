@@ -25,10 +25,11 @@ A comprehensive CTFd plugin that enables dynamic Docker container challenges wit
 - **Board Indicator**: Challenge tiles with a running instance get a colored outline + pulsing dot on the challenges page
 - **Resource Control**: Global limits for CPU, memory and process count, with optional **per-challenge overrides**
 - **Provisioning Throttle**: Caps how many containers start simultaneously (protects the Docker host from start-of-CTF stampedes)
-- **Port Management**: Automatic port allocation and mapping with Redis locking
+- **Labelled Ports**: One challenge can expose several ports, each with a label and a protocol (`terminal:7681:http, ssh:22:ssh, web:80:http`); players get one row per endpoint, in the order the admin wrote them: an "open" link for http/https, a copyable `ssh user@host -p PORT` for ssh, `nc host port` for tcp
+- **Port Management**: Automatic port allocation (random order, so a freed port is not handed out again right away) with Redis locking
 - **Custom Naming**: Containers named as `challengename_accountid_uuid` for easy identification
 - **Multi-Deployment Safe**: Every container is stamped with a deployment ID, so multiple CTFd instances can share one Docker host
-- **Subdomain routing**: Generate subdomain for each WEB challenge. Read more [here](./SUBDOMAIN_INFO.md)
+- **Subdomain routing**: Generate a subdomain for each http endpoint of a challenge (ssh/tcp endpoints stay on host:port). Read more [here](./SUBDOMAIN_INFO.md)
 
 ### Security
 - **Capabilities Control**: Drop all Docker capabilities by default, add back only whitelisted ones per challenge
@@ -36,8 +37,8 @@ A comprehensive CTFd plugin that enables dynamic Docker container challenges wit
 - **Network Isolation**: Hybrid strategy (see Security Considerations below)
 
 ### Anti-Cheat System
-- **Flag Reuse Detection**: Automatically detects when teams share flags
-- **Instant Ban**: Both flag owner and submitter get banned immediately
+- **Flag Reuse Detection**: Automatically detects when teams share flags (per challenge: a flag pasted into the wrong challenge is just "Incorrect")
+- **Optional Auto-Ban**: Off by default (log, audit and alert only); can ban the submitter, or the submitter and the flag owner
 - **Audit Logging**: Complete trail of all container and flag activities, browsable in the admin panel with filters and CSV export
 - **Cheat Dashboard**: Admin view of all detected cheating attempts, with CSV export
 
@@ -50,7 +51,8 @@ A comprehensive CTFd plugin that enables dynamic Docker container challenges wit
 ### Flag Generation
 - **Static Flags**: Same flag for all teams (e.g., `CTF{static_flag}`)
 - **Random Flags**: Unique per-team flags with pattern (e.g., `CTF{this_is_the_flag_<ran_8>}` -> `CTF{this_is_the_flag_xxxxxxxx}`)
-  - `<ran_N>` produces **exactly N** random characters; an anti-collision fingerprint is embedded inside the requested length so two accounts can never receive the same flag
+  - `<ran_N>` produces **exactly N** random characters (N from 8 to 128); an anti-collision fingerprint is embedded inside the requested length so two accounts can never receive the same flag
+  - Patterns are validated when the challenge is saved (one `<ran_N>` token, no empty static flag, no line breaks)
 - **Automatic Preview**: Real-time flag pattern preview during challenge creation
 
 ### Bulk Import
@@ -75,7 +77,7 @@ A comprehensive CTFd plugin that enables dynamic Docker container challenges wit
 
 1. **Download the latest release:**
 
-Download the latest release from [here](https://github.com/phannhat17/CTFd-Docker-Plugin/releases/latest) and extract it to the `plugins` directory of your CTFd installation.
+Download the latest release from [here](https://github.com/teodoramz/CTFd-Docker-Plugin/releases/latest) and extract it to the `plugins` directory of your CTFd installation.
 
 Remember to rename the extracted folder to `containers`.
 
@@ -95,6 +97,16 @@ Remember to rename the extracted folder to `containers`.
    cache:
       command: redis-server --notify-keyspace-events Ex --appendonly yes
 ```
+
+4. **Install the plugin's Python requirements** (`requirements.txt`: docker, paramiko, apscheduler, pyyaml). CTFd's image installs plugin requirements only when the image is built, so rebuild (`docker compose up -d --build` with the plugin in `CTFd/plugins/containers`) or run `pip install -r CTFd/plugins/containers/requirements.txt` in the CTFd container.
+
+5. **Docker over SSH only:** mount a volume on the CTFd user's `~/.ssh` so the private key survives container recreation (the key is kept on disk, never in the database or in CTFd exports):
+```yaml
+  ctfd:
+    volumes:
+      - ./data/ctfd-ssh:/home/ctfd/.ssh   # chown 1001:1001, chmod 700
+```
+See [Docker over SSH](./docs/ADMIN_GUIDE.md#docker-over-ssh) in the Admin Guide.
 
 ## Security Considerations
 
@@ -169,6 +181,7 @@ Access admin panel: **Admin → Plugin → Containers → Settings**
 - **Connection Hostname**: **CRITICAL - Set to separate domain/IP** (see Security above)
 - **Container Timeout**: Minutes before auto-expiration (default: 60)
 - **Max Renewals**: How many times users can extend (default: 3)
+- **Renewal Length**: Minutes one "Extend" adds (default: 5)
 - **Port Range**: Starting port for container mapping (default: 30000)
 - **Max Concurrent Containers (per User/Team)**: default 3
 - **Max Simultaneous Provisions (global)**: how many containers the platform starts at once (default: 4); extra requests get a "try again in a few seconds" message
@@ -196,7 +209,8 @@ Challenge images must be present on the Docker host **before** instances can sta
 
 3. **Configure Docker:**
    - **Image**: Docker image with tag (e.g., `nginx:latest`, `ubuntu:20.04`)
-   - **Internal Port**: Port exposed inside container (comma-separated list for multi-port challenges)
+   - **Ports**: what the container exposes, as a comma-separated list of `label:port:protocol`, e.g. `terminal:7681:http, ssh:22:ssh, web:80:http`. Protocols: `http`, `https`, `ssh`, `tcp`. Labels are short (up to 20 characters; underscores are shown as spaces). The older forms still work: `80`, `80,22`, `80:http` or `web:80` (missing parts default from the port and the connect type). See [Labelled ports](./docs/CHALLENGE_AUTHORING.md#labelled-ports)
+   - **SSH Username**: user shown in the `ssh user@host -p PORT` command of ssh ports (default `ctf`)
    - **Command**: Optional startup command
 ![alt text](./image-readme/docker.png)
 
@@ -222,7 +236,7 @@ For challenges that need several containers (e.g. a web app + its database), fil
 services:
   web:
     image: mychal-web:latest
-    ports: ["80"]            # published to the player via an allocated port
+    ports: ["web:80:http"]   # labelled like the Ports field; "80" works too
     depends_on: [db]
     cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
     environment:
@@ -238,7 +252,7 @@ How it works per instance:
 - A **dedicated bridge network** is created (`ctfd-inst-<uuid>`); services resolve each other by name; instances of different teams cannot reach each other
 - Services start in **dependency order** (`depends_on`), each with the standard hardening (drop-all capabilities + per-service `cap_add` whitelist, no-new-privileges, memory/CPU/PIDs limits)
 - The `FLAG` environment variable is injected into **every** service, and `{FLAG}` placeholders in commands/environment are substituted
-- Only container ports listed under `ports:` are published (host side is allocated automatically); at least one service must publish a port
+- Only container ports listed under `ports:` are published (host side is allocated automatically); at least one service must publish a port. Entries are classic (`"80"`, `"8080:80"`, host side ignored) or labelled (`"ssh:22:ssh"`); unlabelled ports are labelled after their service. Labels must be unique across services. Compose endpoints are always published host ports (no subdomain routing)
 - On stop/expire/solve, **all** service containers and the instance network are removed; the reconcile job cleans up any leftovers
 
 **Supported service keys**: `image` (tagged, required), `command`, `environment`, `ports`, `cap_add`, `depends_on` — anything else (`volumes`, `privileged`, `network_mode`, `build`, ...) is rejected at save time. Max 5 services.
@@ -256,10 +270,10 @@ The CSV import also accepts a `compose_yaml` column (quote the multi-line YAML);
 #### Example CSV
 
 ```csv
-name,category,description,image,internal_port,internal_ports,command,connection_type,connection_info,capabilities,drop_all_caps,no_new_privileges,memory_limit,cpu_limit,flag_pattern,scoring_type,value,initial,decay,minimum,decay_function,state
-Web Challenge,Web,Find the flag in web app,nginx:latest,80,,,http,Access via browser,,true,true,,,CTF{web_<ran_8>},dynamic,,500,25,100,logarithmic,visible
-Simple Challenge,Misc,Easy one,alpine:latest,22,,,tcp,Just connect,,true,true,,,CTF{static_flag},standard,50,,,,standard,visible
-SSH Challenge,Pwn,SSH in and get root,ubuntu:20.04,22,,/usr/sbin/sshd -D,ssh,user:ctf pass:ctf,"CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE",true,true,1g,1.0,CTF{<ran_16>},dynamic,,500,20,100,logarithmic,visible
+name,category,description,image,port_spec,ssh_username,command,connection_type,connection_info,capabilities,drop_all_caps,no_new_privileges,memory_limit,cpu_limit,flag_pattern,scoring_type,value,initial,decay,minimum,decay_function,state
+Web Challenge,Web,Find the flag in web app,nginx:latest,web:80:http,,,http,Access via browser,,true,true,,,CTF{web_<ran_8>},dynamic,,500,25,100,logarithmic,visible
+Simple Challenge,Misc,Easy one,alpine:latest,service:1337:tcp,,,tcp,Just connect,,true,true,,,CTF{static_flag},standard,50,,,,standard,visible
+Web Terminal Lab,Pwn,Terminal and SSH,mylab:1.0,"terminal:7681:http, ssh:22:ssh, web:80:http",student,,http,user student pass student,"CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE",true,true,1g,1.0,CTF{<ran_16>},dynamic,,500,20,100,logarithmic,visible
 ```
 
 **Optional columns** (defaults apply when left empty):
@@ -269,7 +283,8 @@ SSH Challenge,Pwn,SSH in and get root,ubuntu:20.04,22,,/usr/sbin/sshd -D,ssh,use
 | `capabilities` | Comma- or semicolon-separated Linux capabilities to add back (e.g. `"CHOWN,SETUID,SETGID"`). Quote the value if you use commas. Only whitelisted capabilities are applied at container start; unknown ones are dropped with a warning in the logs. | empty |
 | `drop_all_caps` | `true`/`false` — drop all default Docker capabilities | `true` |
 | `no_new_privileges` | `true`/`false` — set the `no-new-privileges` security option | `true` |
-| `internal_ports` | Comma-separated list for multi-port challenges (e.g. `"80,22"`). Quote the value. | empty |
+| `port_spec` | Labelled ports, e.g. `"terminal:7681:http, ssh:22:ssh"`. Quote the value (it contains commas). Older files with `internal_port` / `internal_ports` (`"80,22"`) columns still import. | `22` |
+| `ssh_username` | User in the ssh command shown to players | `ctf` |
 | `memory_limit` | Per-challenge memory override (e.g. `1g`, `256m`) | global setting |
 | `cpu_limit` | Per-challenge CPU override (e.g. `1.0`) | global setting |
 
@@ -295,10 +310,10 @@ Before the CTF starts, validate every challenge from **Admin → Containers → 
 ![](./image-readme/user.png)
 
 2. Container spawns within seconds
-3. Connection info displayed with copy-to-clipboard buttons:
-   - HTTP: Browser link
-   - TCP: `nc host port`
-   - SSH: full `ssh` command
+3. One row per endpoint, in the order the admin listed the ports, each with its label and a copy-to-clipboard button:
+   - http/https: link that opens in a new tab
+   - ssh: `ssh user@host -p PORT`
+   - tcp: `nc host port`
 
 ![](./image-readme/http.png)
 ![](./image-readme/tcp.png)
@@ -310,7 +325,7 @@ Before the CTF starts, validate every challenge from **Admin → Containers → 
 ### Container Lifecycle
 
 - **Initial Timeout**: Set by admin (default: 60 minutes)
-- **Extend**: Users can extend +5 minutes (up to max renewals limit) — added on top of the remaining time
+- **Extend**: Users can extend by the configured renewal length (default 5 minutes, up to the max renewals limit), added on top of the remaining time
 - **Restart**: Stops the current instance and provisions a fresh one with a **new flag**
 - **Auto-Expire**: Container killed exactly at expiration time
 - **Auto-Stop**: Container killed when flag submitted correctly
@@ -320,7 +335,7 @@ Before the CTF starts, validate every challenge from **Admin → Containers → 
 
 - **Static Flags**: Same for all teams
 - **Random Flags**: Unique per team, auto-generated
-- **Anti-Cheat**: Reusing another team's flag = instant ban
+- **Anti-Cheat**: Submitting another team's flag is logged, audited and alerted; banning is opt-in (Settings → Auto-ban on flag reuse)
 
 ## Admin Dashboard
 
@@ -340,7 +355,7 @@ Access: **Admin → Containers → Instances**
 - **Container Info**:
   - Challenge name
   - Team/User (clickable links)
-  - Connection port
+  - Endpoints (label, protocol, port)
   - Expiry countdown
   - Actions (stop, delete, logs)
 
@@ -356,7 +371,7 @@ Shows all detected flag-sharing attempts with:
 - Flag hash
 - Original owner
 - Second submitter
-- Automatic ban status
+- Whether an account was banned (only when auto-ban is enabled)
 - **Export CSV** button
 
 ### Audit Log
@@ -376,6 +391,7 @@ Every event the plugin records — instance lifecycle (created/started/renewed/s
 - [x] Audit log browser + CSV exports
 - [x] Health dashboard & infrastructure alerts
 - [x] Support docker compose file for challenge creation (multi-container challenges)
+- [x] Labelled ports (`label:port:protocol`) with per-endpoint player rows
 - [ ] Prometheus metrics endpoint
 - [ ] Multi-host Docker backend (spread instances across several daemons)
 

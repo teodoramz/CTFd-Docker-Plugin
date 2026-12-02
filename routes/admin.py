@@ -1,6 +1,9 @@
 """
 Admin Routes - Container management for admins
 """
+import logging
+import os
+
 from flask import Blueprint, request, jsonify, render_template, session
 from CTFd.utils.decorators import admins_only
 from CTFd.models import db
@@ -9,7 +12,11 @@ from ..models.challenge import ContainerChallenge
 from ..models.flag import ContainerFlagAttempt
 from ..models.audit import ContainerAuditLog
 from ..models.config import ContainerConfig
+from .user import serialize_connection
+from ..utils.errors import DockerUnavailable
 from CTFd.utils.security.auth import generate_nonce
+
+logger = logging.getLogger(__name__)
 
 admin_bp = Blueprint('containers_admin', __name__, url_prefix='/admin/containers')
 
@@ -193,12 +200,13 @@ def settings():
         'ssh_hostname': ContainerConfig.get('ssh_hostname', ''),
         'ssh_port': ContainerConfig.get('ssh_port', '22'),
         'ssh_user': ContainerConfig.get('ssh_user', 'root'),
-        'ssh_key_content': ContainerConfig.get('ssh_key_content', ''),
+        'ssh_key': ssh_key_status(),
         'ssh_known_hosts': ContainerConfig.get('ssh_known_hosts', ''),
         'docker_base_url': ContainerConfig.get('docker_socket', ''),
         'docker_hostname': ContainerConfig.get('connection_host', ''),
         'container_expiration': ContainerConfig.get('default_timeout', '60'),
         'max_renewals': ContainerConfig.get('max_renewals', '3'),
+        'renew_extension_minutes': ContainerConfig.get('renew_extension_minutes', '5'),
         'container_maxmemory': ContainerConfig.get('max_memory', '512m'),
         'container_maxcpu': ContainerConfig.get('max_cpu', '0.5'),
         'port_range_start': ContainerConfig.get('port_range_start', '30000'),
@@ -206,10 +214,11 @@ def settings():
         # Subdomain routing (Traefik)
         'subdomain_enabled': ContainerConfig.get('subdomain_enabled', 'false'),
         'subdomain_base_domain': ContainerConfig.get('subdomain_base_domain', ''),
-        'subdomain_network': ContainerConfig.get('subdomain_network', 'ctfd-network'),
+        'subdomain_network': ContainerConfig.get('subdomain_network', 'ctfd-challenges'),
         'container_max_concurrent_count': ContainerConfig.get('container_max_concurrent_count', '3'),
         'max_concurrent_provisions': ContainerConfig.get('max_concurrent_provisions', '4'),
         'container_discord_webhook_url': ContainerConfig.get('container_discord_webhook_url', ''),
+        'cheat_autoban': ContainerConfig.get('cheat_autoban', 'off'),
     }
     
     # Get Docker status
@@ -482,6 +491,8 @@ def api_instances():
                 'account_id': instance.account_id,
                 'container_id': instance.container_id,
                 'port': instance.connection_port,
+                'ports': instance.connection_ports,
+                'endpoints': (instance.connection_info or {}).get('endpoints'),
                 'status': instance.status,
                 'created_at': instance.created_at.isoformat(),
                 'expires_at': instance.expires_at.isoformat(),
@@ -677,13 +688,54 @@ def list_cheats():
         return jsonify({'error': str(e)}), 500
 
 
+#: Settings never returned by the config API (key material)
+SECRET_SETTINGS = frozenset({'flag_encryption_key', 'ssh_key_content'})
+
+
+def _load_private_key(text):
+    """Parse a private key with paramiko (raises ValueError when unreadable)."""
+    import io
+    import paramiko
+    errors = []
+    for cls in (paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.RSAKey):
+        try:
+            return cls.from_private_key(io.StringIO(text))
+        except Exception as e:  # wrong type or unreadable
+            errors.append(str(e))
+    raise ValueError('SSH private key could not be read (supported: ed25519, ECDSA, RSA)')
+
+
+def _key_fingerprint(key):
+    import base64
+    import hashlib
+    digest = hashlib.sha256(key.asbytes()).digest()
+    return 'SHA256:' + base64.b64encode(digest).decode().rstrip('=')
+
+
+def ssh_key_status():
+    """What the settings page shows instead of the key itself"""
+    from ..utils import ssh_files
+    hostname = ContainerConfig.get('ssh_hostname', '')
+    if not hostname:
+        return {'installed': False, 'path': None, 'fingerprint': None}
+    path = ssh_files.key_path(ssh_files.host_alias(hostname))
+    status = {'installed': os.path.exists(path), 'path': path, 'fingerprint': None}
+    if status['installed']:
+        try:
+            with open(path) as f:
+                status['fingerprint'] = _key_fingerprint(_load_private_key(f.read()))
+        except Exception as e:
+            status['fingerprint'] = f'unreadable ({e})'
+    return status
+
+
 @admin_bp.route('/api/config', methods=['GET'], endpoint='api_config')
 @admins_only
 def get_config():
-    """Get plugin configuration"""
+    """Get plugin configuration (key material is never returned)"""
     try:
-        config = ContainerConfig.get_all()
-        return jsonify({'config': config})
+        config = {k: v for k, v in ContainerConfig.get_all().items() if k not in SECRET_SETTINGS}
+        return jsonify({'config': config, 'ssh_key': ssh_key_status()})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -692,127 +744,58 @@ def get_config():
 @admins_only
 def update_config():
     """
-    Update plugin configuration and create SSH config if needed
+    Update plugin configuration (partial updates allowed).
+
+    Everything is validated before anything is saved. For SSH mode the
+    private key is written to ~/.ssh of the CTFd user only - never to the
+    database, so it stays out of CTFd exports - together with the generated
+    ssh config and known_hosts that docker-py reads.
     """
+    from ..utils import ssh_files
+    from ..utils.settings import SSH_KEYS, clean_settings, ssh_settings
+    from ..utils.validation import validate_private_key
+
+    data = request.get_json(silent=True)
+    current = ContainerConfig.get_all()
     try:
-        import os
-        data = request.get_json()
-        
-        # Update all config
-        for key, value in data.items():
-            ContainerConfig.set(key, str(value))
-        
-        # Handle Docker connection based on type
-        docker_type = data.get('docker_type', 'local')
-        
-        if docker_type == 'ssh':
-            # Create SSH config files
-            ssh_dir = os.path.expanduser('~/.ssh')
-            os.makedirs(ssh_dir, exist_ok=True)
-            
-            ssh_hostname = data.get('ssh_hostname', '')
-            # Sanitize hostname to prevent path traversal
-            import re
-            safe_hostname = re.sub(r'[^a-zA-Z0-9.-]', '_', ssh_hostname)
-            
-            ssh_port = data.get('ssh_port', '22')
-            ssh_user = data.get('ssh_user', 'root')
-            ssh_key_content = data.get('ssh_key_content', '')
-            ssh_known_hosts = data.get('ssh_known_hosts', '')
-            
-            if not ssh_hostname:
-                return jsonify({'error': 'SSH hostname is required'}), 400
-            
-            # Create unique host alias
-            host_alias = f"ctfd-docker-{safe_hostname}"
-            
-            # Write SSH private key
-            key_path = os.path.join(ssh_dir, f'{host_alias}_key')
-            if ssh_key_content:
-                with open(key_path, 'w') as f:
-                    f.write(ssh_key_content)
-                os.chmod(key_path, 0o600)
-            
-            # Write/update known_hosts
-            known_hosts_path = os.path.join(ssh_dir, 'known_hosts')
-            if ssh_known_hosts:
-                # Read existing known_hosts
-                existing_hosts = []
-                if os.path.exists(known_hosts_path):
-                    with open(known_hosts_path, 'r') as f:
-                        existing_hosts = f.readlines()
-                
-                # Remove old entries for this host
-                existing_hosts = [line for line in existing_hosts if ssh_hostname not in line]
-                
-                # Add new entry
-                existing_hosts.append(ssh_known_hosts.strip() + '\n')
-                
-                # Write back
-                with open(known_hosts_path, 'w') as f:
-                    f.writelines(existing_hosts)
-                os.chmod(known_hosts_path, 0o644)
-            
-            # Create/update SSH config
-            config_path = os.path.join(ssh_dir, 'config')
-            
-            # Read existing config
-            existing_config = []
-            if os.path.exists(config_path):
-                with open(config_path, 'r') as f:
-                    existing_config = f.readlines()
-            
-            # Remove old config for this host alias
-            new_config = []
-            skip_until_next_host = False
-            for line in existing_config:
-                if line.strip().startswith('Host ') and host_alias in line:
-                    skip_until_next_host = True
-                elif line.strip().startswith('Host ') and host_alias not in line:
-                    skip_until_next_host = False
-                
-                if not skip_until_next_host:
-                    new_config.append(line)
-            
-            # Add new config
-            new_config.append('\n')
-            new_config.append('# CTFd Docker Plugin - Auto-generated\n')
-            new_config.append(f'Host {host_alias}\n')
-            new_config.append(f'    HostName {ssh_hostname}\n')
-            new_config.append(f'    User {ssh_user}\n')
-            new_config.append(f'    Port {ssh_port}\n')
-            if ssh_key_content:
-                new_config.append(f'    IdentityFile {key_path}\n')
-            new_config.append(f'    StrictHostKeyChecking yes\n')
-            new_config.append(f'    UserKnownHostsFile {known_hosts_path}\n')
-            
-            # Write config
-            with open(config_path, 'w') as f:
-                f.writelines(new_config)
-            os.chmod(config_path, 0o644)
-            
-            # Update docker socket URL to use SSH alias
-            docker_socket = f'ssh://{host_alias}'
-            ContainerConfig.set('docker_socket', docker_socket)
-            
-            # Reconnect Docker
-            docker_service.base_url = docker_socket
-            docker_service._connect()
-        else:
-            # Local docker
-            docker_socket = 'unix://var/run/docker.sock'
-            ContainerConfig.set('docker_socket', docker_socket)
-            
-            # Reconnect Docker
-            docker_service.base_url = docker_socket
-            docker_service._connect()
-        
-        return jsonify({'success': True})
-        
+        cleaned = clean_settings(data, current)
+        key_text = None
+        if (data.get('ssh_key_content') or '').strip():
+            key_text = validate_private_key(data['ssh_key_content'])
+            _load_private_key(key_text)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+
+    merged = dict(current)
+    merged.update(cleaned)
+    docker_type = merged.get('docker_type', 'local')
+    connection_changed = bool(SSH_KEYS & set(data))
+
+    try:
+        if docker_type == 'ssh' and connection_changed:
+            hostname, port, user, known_hosts = ssh_settings(merged)
+            try:
+                alias, key_path = ssh_files.install(hostname, port, user, known_hosts, key_text=key_text)
+            except FileNotFoundError:
+                return jsonify({'error': 'SSH private key is required (no key is installed for this host yet)'}), 400
+            cleaned['docker_socket'] = f'ssh://{alias}'
+        elif docker_type == 'local' and connection_changed:
+            cleaned['docker_socket'] = 'unix://var/run/docker.sock'
+
+        for key, value in cleaned.items():
+            ContainerConfig.set(key, value)
+        # Older versions stored the key in the database: drop it
+        ContainerConfig.delete('ssh_key_content')
+
+        if 'docker_socket' in cleaned:
+            docker_service.reconnect(cleaned['docker_socket'])
+
+        return jsonify({'success': True, 'docker_connected': docker_service.client is not None,
+                        'docker_error': docker_service.last_error})
+
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({'error': str(e)}), 500
+        logger.error(f"Saving container settings failed: {e}", exc_info=True)
+        return jsonify({'error': f'Saving settings failed: {e}'}), 500
 
 
 @admin_bp.route('/api/cleanup/expired', methods=['POST'], endpoint='api_cleanup_expired')
@@ -845,14 +828,9 @@ def list_images():
         if not docker_service:
             return jsonify({'error': 'Docker service not available'}), 500
         
-        images = docker_service.list_images()
-        # Extract image names/tags
-        image_list = []
-        for img in images:
-            if img.tags:
-                image_list.extend(img.tags)
-        
-        return jsonify({'images': image_list})
+        return jsonify({'images': docker_service.list_images()})
+    except DockerUnavailable as e:
+        return jsonify({'error': str(e)}), 503
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -939,6 +917,8 @@ def docker_health_check():
             return jsonify({
                 'connected': False,
                 'error': 'Cannot connect to Docker daemon',
+                'last_error': docker_service.last_error,
+                'retry_in_seconds': round(docker_service._backoff.seconds_until_retry()),
                 'socket': ContainerConfig.get('docker_socket', 'Not configured')
             })
         
@@ -989,9 +969,15 @@ def test_notification():
         if not notification_service:
              return jsonify({'error': 'Notification service not available'}), 500
         
-        data = request.get_json()
+        from ..utils.validation import validate_discord_webhook
+        data = request.get_json() or {}
         type = data.get('type', 'connection')
-        url = data.get('url')
+        try:
+            # Only Discord webhook URLs: this endpoint must not become a way
+            # to make the server POST to arbitrary internal addresses
+            url = validate_discord_webhook(data.get('url')) or None
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
         
         success = False
         if type == 'connection':
@@ -1037,7 +1023,9 @@ def test_challenge(challenge_id):
         else:
             account_id = user.id
 
-        instance = container_service.create_instance(challenge_id, account_id, user.id)
+        # Admin dry runs are not counted against the per-account limit
+        instance = container_service.create_instance(challenge_id, account_id, user.id,
+                                                     enforce_limit=False)
 
         # Give the container a moment to boot, then grab the first log lines
         time.sleep(1)
@@ -1070,11 +1058,8 @@ def test_challenge(challenge_id):
         return jsonify({
             'success': True,
             'instance_uuid': instance.uuid,
-            'connection': {
-                'host': instance.connection_host,
-                'port': instance.connection_port,
-                'ports': instance.connection_ports
-            },
+            # Same object players get, incl. the labelled endpoints
+            'connection': serialize_connection(instance),
             'expires_at': instance.expires_at.isoformat() if instance.expires_at else None,
             'flag': flag,
             'logs': logs
@@ -1085,7 +1070,7 @@ def test_challenge(challenge_id):
 
 
 # ============================================================================
-# Import Challenges from Excel
+# Import challenges (CSV, parsed in the browser - see container_import.html)
 # ============================================================================
 
 @admin_bp.route('/import', methods=['GET'])
@@ -1099,289 +1084,54 @@ def import_challenges_page():
                          docker_info=docker_info)
 
 
-@admin_bp.route('/api/import', methods=['POST'])
-@admins_only
-def import_challenges():
-    """Import challenges from Excel file (API endpoint)"""
-    # Get Docker status for error responses
-    connected, docker_info = _get_docker_status()
-    try:
-        import openpyxl
-        import re
-        from werkzeug.utils import secure_filename
-        from CTFd.models import Challenges, Flags
-        
-        if 'file' not in request.files:
-            return jsonify({'success': False, 'error': 'No file uploaded'}), 400
-        
-        file = request.files['file']
-        if file.filename == '':
-            return jsonify({'success': False, 'error': 'No file selected'}), 400
-        
-        if not file.filename.endswith(('.xlsx', '.xls')):
-            return jsonify({'success': False, 'error': 'File must be Excel (.xlsx or .xls)'}), 400
-        
-        # Read Excel
-        wb = openpyxl.load_workbook(file, data_only=True)
-        
-        # Try to find "Challenges" sheet or use first sheet
-        if 'Challenges' in wb.sheetnames:
-            ws = wb['Challenges']
-        else:
-            ws = wb.active
-        
-        # Parse header row
-        headers = []
-        for cell in ws[1]:
-            headers.append(cell.value.lower().strip() if cell.value else '')
-        
-        # Required columns
-        required = ['name', 'category', 'image']
-        for req in required:
-            if req not in headers:
-                return jsonify({'success': False, 'error': f'Missing required column: {req}'}), 400
-        
-        # Import challenges
-        created_count = 0
-        errors = []
-        
-        for row_idx, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
-            try:
-                # Map row to dict
-                row_data = {}
-                for idx, value in enumerate(row):
-                    if idx < len(headers) and headers[idx]:
-                        row_data[headers[idx]] = value
-                
-                # Skip empty rows
-                if not row_data.get('name'):
-                    continue
-                
-                # Parse flag pattern
-                flag_pattern = row_data.get('flag_pattern', 'CTF{flag}')
-                flag_mode = 'static'
-                flag_prefix = 'CTF{'
-                flag_suffix = '}'
-                random_flag_length = 0
-                
-                random_match = re.search(r'<ran_(\d+)>', flag_pattern)
-                if random_match:
-                    flag_mode = 'random'
-                    random_flag_length = int(random_match.group(1))
-                    parts = flag_pattern.split(random_match.group(0))
-                    flag_prefix = parts[0] if len(parts) > 0 else 'CTF{'
-                    flag_suffix = parts[1] if len(parts) > 1 else '}'
-                else:
-                    flag_prefix = flag_pattern
-                    flag_suffix = ''
-                
-                # Parse scoring
-                scoring_type = str(row_data.get('scoring_type', 'standard')).lower()
-                value = None
-                container_initial = None
-                container_decay = None
-                container_minimum = None
-                decay_function = 'logarithmic'
-                
-                if scoring_type == 'dynamic':
-                    container_initial = int(row_data.get('initial', 500))
-                    container_decay = int(row_data.get('decay', 20))
-                    container_minimum = int(row_data.get('minimum', 100))
-                    decay_function = str(row_data.get('decay_function', 'logarithmic')).lower()
-                    value = container_initial
-                else:
-                    value = int(row_data.get('value', 100))
-                    container_initial = None
-                    container_decay = None
-                    container_minimum = None
-                
-                # Parse security capabilities
-                raw_caps = str(row_data.get('capabilities') or '')
-                capabilities = ','.join(
-                    c.strip().upper() for c in re.split(r'[,;]', raw_caps) if c.strip()
-                )
-
-                def parse_bool(val, default=True):
-                    if val is None or str(val).strip() == '':
-                        return default
-                    return str(val).strip().lower() in ('true', '1', 'yes')
-
-                # Multi-container mode: validate compose, derive fallbacks
-                compose_yaml_val = str(row_data.get('compose_yaml') or '').strip()
-                image_val = str(row_data.get('image') or '').strip()
-                internal_port_val = row_data.get('internal_port')
-                if compose_yaml_val:
-                    from ..services.compose_parser import parse_compose, get_entry_service
-                    entry_svc = get_entry_service(parse_compose(compose_yaml_val))
-                    if not image_val:
-                        image_val = entry_svc['image']
-                    if not internal_port_val:
-                        internal_port_val = entry_svc['ports'][0]
-                if not image_val:
-                    raise Exception("'image' is required (or provide compose_yaml)")
-
-                # Create challenge
-                challenge = ContainerChallenge(
-                    name=str(row_data['name']),
-                    category=str(row_data['category']),
-                    description=str(row_data.get('description', '')),
-                    value=value,
-                    state=str(row_data.get('state', 'visible')),
-                    type='container',
-
-                    # Container fields
-                    image=image_val,
-                    compose_yaml=compose_yaml_val or None,
-                    internal_port=int(internal_port_val or 22),
-                    internal_ports=str(row_data.get('internal_ports') or ''),
-                    command=str(row_data.get('command', '')),
-                    container_connection_type=str(row_data.get('connection_type', 'ssh')),
-                    container_connection_info=str(row_data.get('connection_info', '')),
-
-                    # Security capabilities
-                    capabilities=capabilities,
-                    drop_all_caps=parse_bool(row_data.get('drop_all_caps'), default=True),
-                    no_new_privileges=parse_bool(row_data.get('no_new_privileges'), default=True),
-
-                    # Per-challenge resource overrides (empty = global defaults)
-                    memory_limit=str(row_data.get('memory_limit')).strip() if row_data.get('memory_limit') else None,
-                    cpu_limit=float(row_data.get('cpu_limit')) if row_data.get('cpu_limit') else None,
-
-                    # Flag fields
-                    flag_mode=flag_mode,
-                    flag_prefix=flag_prefix,
-                    flag_suffix=flag_suffix,
-                    random_flag_length=random_flag_length,
-                    
-                    # Scoring fields
-                    container_initial=container_initial,
-                    container_decay=container_decay,
-                    container_minimum=container_minimum,
-                    decay_function=decay_function
-                )
-                
-                db.session.add(challenge)
-                db.session.flush()  # Get ID
-                
-                # Create dummy flag
-                dummy_flag = Flags(
-                    challenge_id=challenge.id,
-                    type='static',
-                    content='[Container flag - auto-generated per instance]',
-                    data=''
-                )
-                db.session.add(dummy_flag)
-                
-                created_count += 1
-                
-            except Exception as e:
-                errors.append(f'Row {row_idx}: {str(e)}')
-                continue
-        
-        db.session.commit()
-        
-        # Return JSON response
-        return jsonify({
-            'success': True,
-            'created': created_count,
-            'errors': errors
-        })
-        
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
 @admin_bp.route('/download-template')
 @admins_only
 def download_template():
-    """Download CSV template for importing challenges"""
+    """Download CSV template for importing challenges (Admin -> Containers -> Import)"""
     try:
-        from flask import make_response
+        import csv
         import io
-        
-        # CSV headers
+        from flask import make_response
+
         headers = [
-            'name', 'category', 'description', 'image', 'internal_port', 'internal_ports',
+            'name', 'category', 'description', 'image', 'port_spec', 'ssh_username',
             'command', 'connection_type', 'connection_info',
             'capabilities', 'drop_all_caps', 'no_new_privileges',
             'memory_limit', 'cpu_limit',
             'flag_pattern', 'scoring_type', 'value',
             'initial', 'decay', 'minimum', 'decay_function', 'state'
         ]
-
-        # Example rows
+        base = {h: '' for h in headers}
+        base.update({'drop_all_caps': 'true', 'no_new_privileges': 'true', 'state': 'visible'})
         examples = [
-            {
-                'name': 'Web Challenge Example',
-                'category': 'Web',
-                'description': 'Find the flag',
-                'image': 'nginx:latest',
-                'internal_port': '80',
-                'internal_ports': '',
-                'command': '',
-                'connection_type': 'http',
-                'connection_info': 'Access via browser',
-                'capabilities': '',
-                'drop_all_caps': 'true',
-                'no_new_privileges': 'true',
-                'memory_limit': '',
-                'cpu_limit': '',
-                'flag_pattern': 'CTF{static_flag}',
-                'scoring_type': 'standard',
-                'value': '100',
-                'initial': '',
-                'decay': '',
-                'minimum': '',
-                'decay_function': '',
-                'state': 'visible'
-            },
-            {
-                'name': 'SSH Challenge Example',
-                'category': 'Pwn',
-                'description': 'SSH and find flag',
-                'image': 'ubuntu:20.04',
-                'internal_port': '22',
-                'internal_ports': '',
-                'command': '/usr/sbin/sshd -D',
-                'connection_type': 'ssh',
-                'connection_info': 'user:ctf pass:ctf',
-                'capabilities': 'CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE',
-                'drop_all_caps': 'true',
-                'no_new_privileges': 'true',
-                'memory_limit': '1g',
-                'cpu_limit': '1.0',
-                'flag_pattern': 'CTF{<ran_16>}',
-                'scoring_type': 'dynamic',
-                'value': '',
-                'initial': '500',
-                'decay': '20',
-                'minimum': '100',
-                'decay_function': 'logarithmic',
-                'state': 'visible'
-            }
+            dict(base, name='Web Challenge Example', category='Web', description='Find the flag',
+                 image='nginx:latest', port_spec='web:80:http', connection_type='http',
+                 connection_info='Access via browser', flag_pattern='CTF{static_flag}',
+                 scoring_type='standard', value='100'),
+            dict(base, name='SSH Challenge Example', category='Pwn', description='SSH and find flag',
+                 image='ubuntu:20.04', port_spec='ssh:22:ssh', ssh_username='ctf',
+                 command='/usr/sbin/sshd -D', connection_type='ssh', connection_info='password: ctf',
+                 capabilities='CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE',
+                 memory_limit='1g', cpu_limit='1.0', flag_pattern='CTF{<ran_16>}',
+                 scoring_type='dynamic', initial='500', decay='20', minimum='100',
+                 decay_function='logarithmic'),
+            dict(base, name='Web Terminal Example', category='Linux',
+                 description='Browser terminal, SSH and a web app in one instance',
+                 image='example/multi:latest', port_spec='terminal:7681:http, ssh:22:ssh, web:80:http',
+                 ssh_username='student', connection_type='http', connection_info='password: student',
+                 capabilities='CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE,NET_BIND_SERVICE',
+                 flag_pattern='CTF{<ran_16>}', scoring_type='standard', value='200'),
         ]
-        
-        # Build CSV
+
         output = io.StringIO()
-        output.write(','.join(headers) + '\n')
-        
-        for example in examples:
-            row = []
-            for header in headers:
-                value = example.get(header, '')
-                # Escape commas and quotes
-                if ',' in value or '"' in value:
-                    value = '"' + value.replace('"', '""') + '"'
-                row.append(value)
-            output.write(','.join(row) + '\n')
-        
-        # Create response
+        writer = csv.DictWriter(output, fieldnames=headers, lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(examples)
+
         response = make_response(output.getvalue())
         response.headers['Content-Type'] = 'text/csv'
         response.headers['Content-Disposition'] = 'attachment; filename=container_challenges_template.csv'
-        
         return response
-        
+
     except Exception as e:
         return jsonify({'error': str(e)}), 500

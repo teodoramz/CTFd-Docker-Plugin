@@ -11,16 +11,67 @@ Operating the plugin before and during a CTF. For installation see the
 | Docker Connection Type | `local` (socket mount) or `ssh` (remote host; the plugin writes the key, `known_hosts` and an SSH config alias for you) | local |
 | Connection Hostname | Host/IP shown to players in connection info. **Must be a different domain/IP than CTFd itself** — see the cookie-theft warning in the README | localhost |
 | Container Expiration | Instance lifetime in minutes | 60 |
-| Default Max Renewals | How many +5 min extensions a player gets | 3 |
+| Default Max Renewals | How many extensions a player gets | 3 |
+| Renewal Length | Minutes one "Extend" adds (1–1440) | 5 |
 | Port Range | Host ports allocated to instances | 30000–31000 |
 | Max Concurrent Containers (per User/Team) | Per-account instance cap; the error message tells players which challenges hold their slots | 3 |
 | Max Simultaneous Provisions (global) | How many containers the platform starts at once; extra requests get "try again in a few seconds". Protects the Docker host at CTF start | 4 |
 | Max Memory / Max CPU | Global resource defaults (per-challenge overrides win) | 512m / 0.5 |
-| Subdomain routing | Traefik-based per-challenge subdomains for web challenges — see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md) | off |
-| Discord Webhook | Receives cheat alerts, provisioning errors and infrastructure alerts; test buttons included | empty |
+| Subdomain routing | Traefik-based subdomains for the http endpoints of a challenge (ssh/tcp/https endpoints keep host ports) — see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md) | off |
+| Discord Webhook | Receives cheat alerts, provisioning errors and infrastructure alerts; test buttons included. Must be an `https://discord.com/api/webhooks/...` URL | empty |
+| Auto-ban on Flag Reuse | `off`, `submitter` or `both` — see Cheat Log below | off |
 
 Settings apply immediately (no restart), except the Docker connection which
-reconnects on save.
+reconnects on save. Every value is validated before anything is stored:
+hostnames must be plain hostnames or IPs (no scheme, port or path), ports
+and limits must be numbers in range, and unknown keys are refused.
+
+## Docker over SSH
+
+The plugin talks to a remote Docker host through docker-py's SSH transport
+(paramiko, `docker system dial-stdio` on the remote side). In SSH mode:
+
+- **SSH user**: a user that may run `docker` on the remote host. A dedicated
+  user is better than `root`; you can pin its key in `authorized_keys` with
+  `restrict,command="docker system dial-stdio"` so the key can do nothing else.
+- **Known hosts** (required): output of `ssh-keyscan -p PORT HOST`. Unknown
+  host keys are rejected, never accepted on first use. For a port other than
+  22 the entry must read `[HOST]:PORT`; the form tells you if it does not
+  match.
+- **Private key**: unencrypted ed25519, ECDSA or RSA. It is written only to
+  `~/.ssh/ctfd-docker-<host>_key` of the CTFd user (mode 600), never to the
+  database, so it is not part of CTFd exports/backups and the settings page
+  never shows it again (only its SHA256 fingerprint). Leave the field empty
+  to keep the installed key. Keys stored in the database by older versions
+  are moved to disk on the first start and removed from the database.
+
+**Keep the key across container recreation**: mount a volume on the CTFd
+user's `~/.ssh` (`/home/ctfd/.ssh` in the official image, uid 1001):
+
+```yaml
+  ctfd:
+    volumes:
+      - ./data/ctfd-ssh:/home/ctfd/.ssh   # mkdir -p data/ctfd-ssh && chown 1001:1001 data/ctfd-ssh && chmod 700 data/ctfd-ssh
+```
+
+The SSH config and `known_hosts` are regenerated from the settings at every
+start, so only the key really needs the volume. Without it, the log says
+`Docker SSH key missing at ...` after a recreate: paste the key again.
+
+**SSH sessions**: every Docker API connection is one SSH session
+(`docker system dial-stdio`) on a single SSH connection. The plugin keeps at
+most 6 of them and makes further calls wait for a free one, because sshd
+refuses sessions beyond `MaxSessions` (default 10) with
+`ChannelException(2, 'Connect failed')`. If the Docker host's sshd sets
+`MaxSessions` below 7, raise it.
+
+**Docker host outages**: if the Docker host is unreachable at startup or
+drops later, the plugin keeps running and reconnects on its own (first
+retry immediately, then backing off from 2 s to 60 s). Meanwhile players get
+"The challenge server cannot be reached right now" (HTTP 503) instead of a
+hanging request, `GET /admin/containers/api/docker/health` reports the last
+error and the next retry, and one Discord
+infrastructure alert is sent per 15 minutes. No CTFd restart is needed.
 
 ## Images — pull before the CTF
 
@@ -71,16 +122,23 @@ Event types:
 
 ## Cheat Log — `Admin → Containers → Cheat Logs`
 
-Fires when a random-mode flag belonging to another account is submitted.
-Both accounts (and, in team mode, all their members) are **banned
-automatically** and a Discord alert is sent. The submitter only sees
-"Incorrect". Review the log and unban via CTFd's user admin if a case turns
-out to be innocent. Export CSV available.
+Fires when a random-mode flag issued to another account **for the same
+challenge** is submitted (a flag of a different challenge is simply
+"Incorrect", whoever it belongs to). The submitter only sees "Incorrect";
+an audit entry and a Discord alert are written. Export CSV available.
+
+What else happens depends on **Auto-ban on Flag Reuse** in Settings:
+
+| Value | Effect |
+|-------|--------|
+| `off` (default) | Nothing else; review the log and ban via CTFd's admin if warranted |
+| `submitter` | The submitting account is banned (in team mode: the team and all its members) |
+| `both` | Submitter and flag owner are banned, as in earlier versions |
 
 ## Notifications
 
 With a Discord webhook configured you receive:
-- **Cheat detected** — who, which challenge, which flag, whose flag it was
+- **Flag reuse detected** — submitter, flag owner, challenge, a `sha256:` prefix of the flag (matching the audit log; the flag itself is never sent) and the action taken
 - **Container provisioning errors**
 - **Infrastructure alerts** (checked every minute, max one per type per
   15 min): Docker daemon unreachable · port pool ≤ 5% free

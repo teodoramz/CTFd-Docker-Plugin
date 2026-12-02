@@ -46,7 +46,7 @@
 					<h6 class="font-weight-bold text-uppercase text-muted mb-2">Limits & Resources</h6>
 					<dl class="mb-0">
 						<dt>Expiration</dt>
-						<dd>Minutes before container is killed. 0 = Infinite.</dd>
+						<dd>Minutes before container is killed (at least 1).</dd>
 						<dt>Max Renewals</dt>
 						<dd>How many times user can extend time (+5 mins each).</dd>
 						<dt>Concurrent Limit</dt>
@@ -113,10 +113,25 @@
 
 				<div class="form-group">
 					<label for="ssh_key_content">SSH Private Key</label>
-					<textarea class="form-control" name="ssh_key_content" id="ssh_key_content" rows="8"
-						placeholder="-----BEGIN OPENSSH PRIVATE KEY-----\n...">{{ settings.ssh_key_content }}</textarea>
+					{% if settings.ssh_key.installed %}
+					<div class="alert alert-success py-2 mb-2">
+						Key installed: <code>{{ settings.ssh_key.fingerprint }}</code><br>
+						<small>Stored at <code>{{ settings.ssh_key.path }}</code> inside the CTFd container.
+						Leave the field empty to keep it.</small>
+					</div>
+					{% elif settings.ssh_key.path %}
+					<div class="alert alert-warning py-2 mb-2">
+						No key installed at <code>{{ settings.ssh_key.path }}</code>. Paste the private key below.
+					</div>
+					{% endif %}
+					<textarea class="form-control" name="ssh_key_content" id="ssh_key_content" rows="6"
+						autocomplete="off" spellcheck="false"
+						placeholder="{{ 'Leave empty to keep the installed key' if settings.ssh_key.installed else '-----BEGIN OPENSSH PRIVATE KEY-----' }}"></textarea>
 					<small class="form-text text-muted">
-						Paste your SSH private key here (ed25519, RSA, etc.)
+						Unencrypted ed25519, ECDSA or RSA key. It is written only to the CTFd user's
+						<code>~/.ssh</code> (never to the database, so it is not part of CTFd exports) and is
+						never shown again. Mount a volume on <code>/home/ctfd/.ssh</code> so it survives
+						container recreation.
 					</small>
 				</div>
 
@@ -126,7 +141,7 @@
 						placeholder="192.168.1.100 ssh-ed25519 AAAA...">{{ settings.ssh_known_hosts }}</textarea>
 					<small class="form-text text-muted">
 						Paste the known_hosts entry for the remote server. Get it with:
-						<code>ssh-keyscan hostname</code>
+						<code>ssh-keyscan -p PORT hostname</code> (non-22 ports appear as <code>[hostname]:PORT</code>)
 					</small>
 				</div>
 			</div>
@@ -142,10 +157,10 @@
 
 			<div class="form-group">
 				<label for="container_expiration">Default Container Timeout (minutes)</label>
-				<input class="form-control" type="number" name="default_timeout" id="container_expiration"
+				<input class="form-control" type="number" min="1" name="default_timeout" id="container_expiration"
 					placeholder="30" value="{{ settings.container_expiration }}">
 				<small class="form-text text-muted">
-					How long containers run before auto-termination (0 = never)
+					How long containers run before auto-termination, in minutes (at least 1; players can extend it with renewals)
 				</small>
 			</div>
 
@@ -155,6 +170,15 @@
 					value="{{ settings.max_renewals }}">
 				<small class="form-text text-muted">
 					Maximum number of times users can extend container lifetime
+				</small>
+			</div>
+
+			<div class="form-group">
+				<label for="renew_extension_minutes">Renewal Length (minutes)</label>
+				<input class="form-control" type="number" min="1" max="1440" name="renew_extension_minutes"
+					id="renew_extension_minutes" placeholder="5" value="{{ settings.renew_extension_minutes }}">
+				<small class="form-text text-muted">
+					How much time one "Extend" adds to an instance
 				</small>
 			</div>
 
@@ -176,6 +200,19 @@
 				<small class="form-text text-muted">
 					How many containers the platform starts at the same time. Extra requests get a
 					"try again in a few seconds" message - protects the Docker host from start-of-CTF stampedes.
+				</small>
+			</div>
+
+			<div class="form-group">
+				<label for="cheat_autoban">Auto-ban on Flag Reuse</label>
+				<select class="form-control" name="cheat_autoban" id="cheat_autoban">
+					<option value="off" {{ 'selected' if settings.cheat_autoban not in ('submitter', 'both') else '' }}>Off - log, audit and alert only (recommended)</option>
+					<option value="submitter" {{ 'selected' if settings.cheat_autoban == 'submitter' else '' }}>Ban the submitting account</option>
+					<option value="both" {{ 'selected' if settings.cheat_autoban == 'both' else '' }}>Ban the submitter and the flag owner</option>
+				</select>
+				<small class="form-text text-muted">
+					What happens when an account submits a random flag issued to another account. Detections
+					always appear under Cheats and in the audit log; alerts never contain the flag itself.
 				</small>
 			</div>
 
@@ -409,7 +446,12 @@
 			.then(r => r.json())
 			.then(data => {
 				if (data.success) {
-					alert('Settings saved successfully');
+					if (data.docker_connected === false) {
+						alert('Settings saved, but Docker is not reachable yet: ' + (data.docker_error || 'unknown error') +
+							'\nThe plugin keeps retrying in the background.');
+					} else {
+						alert('Settings saved successfully');
+					}
 					location.reload();
 				} else {
 					alert('Error: ' + (data.error || 'Unknown error'));

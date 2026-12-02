@@ -7,7 +7,7 @@ correct flags, hardening and limits.
 
 | | Single image | Compose (multi-container) |
 |-|--------------|---------------------------|
-| Definition | Image + internal port(s) + optional command | `Docker Compose` field (subset, see below) |
+| Definition | Image + labelled ports + optional command | `Docker Compose` field (subset, see below) |
 | Networking | Shared `ctfd-isolated` network, instances can't see each other | Dedicated per-instance network, services reach each other by name |
 | Use when | One process serves the challenge | Web + DB, service + bot, etc. |
 
@@ -16,10 +16,10 @@ correct flags, hardening and limits.
 `Admin → Challenges → Create Challenge → type: container`
 
 1. **Basics** — name, category, description, state.
-2. **Docker** — image **with tag** (`nginx:latest`, not `nginx`); internal
-   port; optional comma-separated `internal_ports` for multi-port
-   (e.g. `80,22`); optional command (supports the `{FLAG}` placeholder).
-   Or fill **Docker Compose** instead (ignores the fields above).
+2. **Docker** — image **with tag** (`nginx:latest`, not `nginx`); **Ports**
+   (see [Labelled ports](#labelled-ports)); **SSH Username** for ssh ports;
+   optional command (supports the `{FLAG}` placeholder). Or fill
+   **Docker Compose** instead (ignores image and ports above).
 3. **Resource Limits (optional)** — memory (`512m`, `1g`), CPU (`0.5`),
    PIDs. Empty = the global defaults from Settings.
 4. **Security & Privileges** — see below.
@@ -28,12 +28,50 @@ correct flags, hardening and limits.
    - linear: `value = initial − decay × solves`
    - logarithmic: parabolic decay with a `minimum` floor.
 
+## Labelled ports
+
+The **Ports** field lists what the container exposes, comma-separated, each
+entry `label:port:protocol`:
+
+```
+terminal:7681:http, ssh:22:ssh, web:80:http
+```
+
+Players see one row per entry, **in this order**:
+
+| Protocol | Player sees |
+|----------|-------------|
+| `http` | `http://HOST:PORT/` link (opens in a new tab) |
+| `https` | `https://HOST:PORT/` link (`:443` omitted) |
+| `ssh` | `ssh USER@HOST -p PORT` to copy; USER is the challenge's **SSH Username** (default `ctf`) |
+| `tcp` (`nc` accepted) | `nc HOST PORT` to copy |
+
+Rules:
+- **Labels**: 1–20 characters, letters, digits, `_` and `-`, starting with a
+  letter or digit; spaces are stored as `_` and `_` is shown as a space
+  (`web_shell` reads "web shell"). Labels and ports must be unique.
+- At most 8 ports per challenge.
+- **Short forms** still work: `80`, `80:http`, `web:80`, and the older
+  `80,22`. A missing protocol comes from the port when several are listed
+  (22 → ssh, 80 → http, 443 → https), otherwise from the challenge's
+  connect type; a missing label is the protocol's name (`web` for
+  http/https), or `web_8080` style when several would clash.
+- Existing challenges keep working unchanged: their `internal_port` /
+  `internal_ports` are read as a port list and labelled with these defaults.
+- With [subdomain routing](../SUBDOMAIN_INFO.md) on, `http` endpoints get a
+  subdomain URL; ssh/tcp/https endpoints keep a host port.
+- Invalid lists are refused when saving, with the reason (e.g.
+  `Ports: "web:80:ftp": unknown protocol "ftp" (use http, https, ssh, tcp)`).
+
 ## Flag patterns
 
 | Pattern | Result |
 |---------|--------|
 | `CTF{my_static_flag}` | Same flag for everyone (static mode) |
-| `CTF{web_<ran_8>}` | `<ran_N>` → **exactly N** random characters, unique per account |
+| `CTF{web_<ran_8>}` | `<ran_N>` → **exactly N** random characters (8–128), unique per account |
+
+The pattern is checked when the challenge is saved: exactly one `<ran_N>`
+token, N from 8 to 128, no empty static flag, no line breaks.
 
 Random-mode details that matter:
 - The flag reaches the container as the `FLAG` environment variable, and any
@@ -41,10 +79,11 @@ Random-mode details that matter:
   image must place `$FLAG` somewhere the player can capture it.**
 - Part of the N characters (half, max 8) is a per-account fingerprint, so two
   teams can never draw the same flag — that would falsely trigger the
-  anti-cheat ban. Keep `N ≥ 8` for comfortable entropy.
+  anti-cheat. That is why N must be at least 8.
 - Restarting an instance generates a **new** flag; the old one stops
   validating.
-- Submitting another team's flag bans **both** teams automatically.
+- Submitting another team's flag is logged as cheating and alerted; banning
+  is opt-in (Settings → Auto-ban on Flag Reuse, off by default).
 
 ## Security & capabilities
 
@@ -55,10 +94,13 @@ only what the image needs — the server enforces this whitelist:
 ```
 AUDIT_WRITE, CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, KILL, NET_ADMIN,
 NET_BIND_SERVICE, NET_RAW, SETGID, SETUID, SYS_ADMIN, SYS_CHROOT,
-SYS_MODULE, SYS_PTRACE, SYS_TIME
+SYS_PTRACE
 ```
 
-Anything else is silently dropped (and logged). Typical sets:
+Anything else is silently dropped (and logged). `SYS_MODULE` and `SYS_TIME`
+are not available: they act on the Docker host itself (kernel modules, the
+host clock), not on the container. Avoid `SYS_ADMIN` unless the challenge
+cannot work without it. Typical sets:
 
 | Image type | Capabilities |
 |------------|-------------|
@@ -78,7 +120,7 @@ Paste into the **Docker Compose** field:
 services:
   web:
     image: mychal-web:latest
-    ports: ["80"]                 # published to the player
+    ports: ["web:80:http"]        # published to the player (labelled)
     depends_on: [db]
     cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]
     environment:
@@ -97,14 +139,18 @@ Rules (enforced at save time, with readable errors):
   `network_mode`, `build`, … cannot be used.
 - Max **5 services**; at least one must publish a port (`ports:` — the host
   side of `"8080:80"` is ignored, the plugin allocates real host ports).
+- Port entries are classic (`"80"`, `"8080:80"`) or labelled like the Ports
+  field (`"ssh:22:ssh"`). Unlabelled ports are labelled after their service
+  (`app`, or `app_8080` when the service has several). Labels must be unique
+  across all services; players see the ports in the order of the file.
 - `depends_on` controls start order; cycles are rejected.
 
 Per instance the plugin creates a dedicated network (`ctfd-inst-<id>`),
 starts services in order with the same hardening/limits as single-image
 challenges, injects `FLAG` into **every** service, and removes everything
 (containers + network) on stop/expire/solve. Instances of different teams
-are fully isolated from each other. Connection info lists ports keyed as
-`service:port`.
+are fully isolated from each other. Players get one row per port, like
+single-image challenges.
 
 > Note: subdomain (Traefik) routing applies to single-image web challenges
 > only — compose instances are always exposed as host:port.
@@ -118,14 +164,15 @@ are fully isolated from each other. Connection info lists ports keyed as
 | `name`, `category` | required | — |
 | `image` | required unless `compose_yaml` is set; must include a tag | — |
 | `description` | | empty |
-| `internal_port` / `internal_ports` | quote lists: `"80,22"` | 22 |
+| `port_spec` | labelled ports, quoted: `"terminal:7681:http, ssh:22:ssh"`; older files with `internal_port` / `internal_ports` still import | 22 |
+| `ssh_username` | user in the players' ssh command | ctf |
 | `command` | supports `{FLAG}` | empty |
 | `connection_type` / `connection_info` | `http`/`tcp`/`ssh`/… + free text | ssh / empty |
 | `capabilities` | quoted, comma or semicolon separated | empty |
 | `drop_all_caps` / `no_new_privileges` | `true`/`false` | true |
 | `memory_limit` / `cpu_limit` | per-challenge overrides | global |
 | `compose_yaml` | quoted multi-line YAML (the importer handles newlines inside quotes) | empty |
-| `flag_pattern` | `CTF{static}` or `CTF{x_<ran_12>}` | `CTF{flag}` |
+| `flag_pattern` | `CTF{static}` or `CTF{x_<ran_12>}`; required, validated by the server | — |
 | `scoring_type` | `standard` or `dynamic` | standard |
 | `value` | standard mode points | 100 |
 | `initial` / `decay` / `minimum` / `decay_function` | dynamic mode | 500/20/100/logarithmic |

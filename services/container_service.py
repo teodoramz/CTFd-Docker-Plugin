@@ -2,6 +2,9 @@
 Container Service - Business logic for container lifecycle
 """
 import logging
+import time
+import uuid as uuid_module
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from flask import request
 from CTFd.models import db
@@ -12,6 +15,13 @@ from ..models.audit import ContainerAuditLog
 from .docker_service import DockerService
 from .flag_service import FlagService
 from .port_manager import PortManager
+from ..utils.errors import (
+    AlreadySolved, ChallengeUnavailable, ContainerLimitReached,
+    DockerUnavailable, ProvisioningBusy, RenewalLimitReached, StartInProgress,
+)
+from ..utils.limits import limit_message, parse_limit
+from ..utils.naming import container_base_name
+from ..utils.ports import endpoint_view, label_slug, ports_map_key
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +68,92 @@ class ContainerService:
             if self._provisions_in_flight > 0:
                 self._provisions_in_flight -= 1
     
-    def create_instance(self, challenge_id: int, account_id: int, user_id: int) -> ContainerInstance:
+    def check_can_start(self, challenge, account_id: int):
+        """Raise when the account may not start an instance of this challenge."""
+        from CTFd.models import Solves
+        already_solved = Solves.query.filter_by(
+            challenge_id=challenge.id,
+            account_id=account_id
+        ).first()
+        if already_solved:
+            raise AlreadySolved("Challenge already solved - cannot create new instance")
+
+    def get_active_instance(self, challenge_id: int, account_id: int):
+        """The account's live (running/provisioning, not expired) instance of a challenge"""
+        return ContainerInstance.query.filter_by(
+            challenge_id=challenge_id,
+            account_id=account_id
+        ).filter(
+            ContainerInstance.status.in_(['running', 'provisioning']),
+            ContainerInstance.expires_at > datetime.utcnow()
+        ).order_by(ContainerInstance.created_at.desc()).first()
+
+    def check_concurrent_limit(self, account_id: int):
+        """Raise ContainerLimitReached when the account runs its maximum of instances"""
+        from ..models.config import ContainerConfig
+        max_containers = parse_limit(ContainerConfig.get('container_max_concurrent_count', 3))
+
+        active = ContainerInstance.query.filter_by(
+            account_id=account_id
+        ).filter(
+            ContainerInstance.status.in_(['running', 'provisioning']),
+            ContainerInstance.expires_at > datetime.utcnow()
+        ).order_by(ContainerInstance.created_at.desc()).all()
+
+        names = []
+        for inst in active:
+            if inst.challenge and getattr(inst.challenge, 'name', None):
+                names.append(inst.challenge.name)
+            else:
+                names.append(f'Challenge #{inst.challenge_id}')
+
+        message = limit_message(names, max_containers)
+        if message:
+            raise ContainerLimitReached(message)
+
+    @contextmanager
+    def _account_start_lock(self, account_id: int, ttl: int = 120, wait: float = 15.0):
+        """
+        Serialize instance starts per account (Redis SET NX), so two parallel
+        requests cannot both pass the concurrent-limit check. Without Redis the
+        lock is skipped (single-worker deployments).
+        """
+        redis = self.port_manager.get_redis_client() if self.port_manager else None
+        if redis is None:
+            yield
+            return
+
+        key = f"containers:start_lock:{account_id}"
+        token = uuid_module.uuid4().hex
+        deadline = time.time() + wait
+        while True:
+            try:
+                acquired = redis.set(key, token, nx=True, ex=ttl)
+            except Exception as e:
+                logger.warning(f"Start lock unavailable ({e}), continuing without it")
+                yield
+                return
+            if acquired:
+                break
+            if time.time() >= deadline:
+                raise StartInProgress(
+                    "Another container is being started for your account - "
+                    "please try again in a few seconds"
+                )
+            time.sleep(0.25)
+
+        try:
+            yield
+        finally:
+            try:
+                current = redis.get(key)
+                if current in (token, token.encode()):
+                    redis.delete(key)
+            except Exception:
+                pass
+
+    def create_instance(self, challenge_id: int, account_id: int, user_id: int,
+                        enforce_limit: bool = True) -> ContainerInstance:
         """
         Create new container instance
         
@@ -66,64 +161,70 @@ class ContainerService:
             challenge_id: Challenge ID
             account_id: Team ID (team mode) or User ID (user mode)
             user_id: Actual user ID creating container
+            enforce_limit: apply the per-account concurrent-instance limit
+                (every player path does; the admin dry run does not)
         
         Returns:
             ContainerInstance object
         
         Raises:
-            Exception if error occurs
+            ContainerError subclasses for expected refusals, Exception otherwise
         """
         # 1. Validate challenge exists
         challenge = ContainerChallenge.query.get(challenge_id)
         if not challenge:
-            raise Exception("Challenge not found")
+            raise ChallengeUnavailable("Challenge not found")
         
         # 2. Check if already solved (prevent creating instance after solve)
-        from CTFd.models import Solves
-        already_solved = Solves.query.filter_by(
-            challenge_id=challenge_id,
-            account_id=account_id
-        ).first()
-        
-        if already_solved:
-            raise Exception("Challenge already solved - cannot create new instance")
+        self.check_can_start(challenge, account_id)
 
-        # Global provisioning throttle (checked before creating any DB records)
-        if not self._acquire_provision_slot():
-            raise Exception(
-                "The platform is starting many containers right now - "
-                "please try again in a few seconds"
-            )
-        try:
-            return self._create_instance_inner(challenge_id, account_id, user_id, challenge)
-        finally:
-            self._release_provision_slot()
+        # Fail fast (and clearly) while the Docker host is unreachable,
+        # before any instance/flag rows are created. This also triggers the
+        # lazy reconnect once the backoff allows it.
+        if not self.docker.is_connected():
+            raise self.docker.unavailable_error()
+
+        with self._account_start_lock(account_id):
+            # 3. Already has a live instance of this challenge -> reuse it
+            existing = self.get_active_instance(challenge_id, account_id)
+            if existing:
+                logger.info(f"Account {account_id} already has an active instance for challenge {challenge_id}")
+                return existing
+
+            # 4. Per-account concurrent limit, checked under the account lock
+            if enforce_limit:
+                self.check_concurrent_limit(account_id)
+
+            # Global provisioning throttle (checked before creating any DB records)
+            if not self._acquire_provision_slot():
+                raise ProvisioningBusy(
+                    "The platform is starting many containers right now - "
+                    "please try again in a few seconds"
+                )
+            try:
+                return self._create_instance_inner(challenge_id, account_id, user_id, challenge)
+            finally:
+                self._release_provision_slot()
 
     def _create_instance_inner(self, challenge_id: int, account_id: int, user_id: int, challenge) -> ContainerInstance:
         """Body of create_instance, executed while holding a provision slot"""
         
-        # 3. Check if already has running instance
-        existing = ContainerInstance.query.filter_by(
+        # Stop any expired instance still marked running
+        expired = ContainerInstance.query.filter_by(
             challenge_id=challenge_id,
             account_id=account_id,
             status='running'
-        ).first()
-        
-        if existing and not existing.is_expired():
-            logger.info(f"Account {account_id} already has running instance for challenge {challenge_id}")
-            return existing
-        
-        # 4. Stop any existing expired instances
-        if existing and existing.is_expired():
-            logger.info(f"Stopping expired instance {existing.uuid}")
-            self.stop_instance(existing, user_id, reason='expired')
+        ).filter(ContainerInstance.expires_at <= datetime.utcnow()).all()
+        for old in expired:
+            logger.info(f"Stopping expired instance {old.uuid}")
+            self.stop_instance(old, user_id, reason='expired')
         
         # 5. Create instance record (status=pending)
         # Set expiration based on global timeout setting
         expires_at = datetime.utcnow() + timedelta(minutes=challenge.get_timeout_minutes())
         
         # Generate flag
-        flag_plaintext = self.flag_service.generate_flag(challenge, account_id=account_id)
+        flag_plaintext = self.flag_service.generate_unique_flag(challenge, account_id=account_id)
         flag_encrypted = self.flag_service.encrypt_flag(flag_plaintext)
         flag_hash = self.flag_service.hash_flag(flag_plaintext)
         
@@ -143,9 +244,10 @@ class ContainerService:
         if challenge.flag_mode == 'random':
             self.flag_service.create_flag_record(instance, challenge, account_id, flag_plaintext)
         
-        # 7. Audit log
+        # 7. Audit log (committed with the instance just below)
         self._create_audit_log(
             'instance_created',
+            commit=False,
             instance_id=instance.id,
             challenge_id=challenge_id,
             account_id=account_id,
@@ -194,57 +296,49 @@ class ContainerService:
             # Check if subdomain routing is enabled
             subdomain_enabled = ContainerConfig.get('subdomain_enabled', 'false').lower() == 'true'
             subdomain_base_domain = ContainerConfig.get('subdomain_base_domain', '')
-            subdomain_network = ContainerConfig.get('subdomain_network', 'ctfd-network')
+            subdomain_network = ContainerConfig.get('subdomain_network', 'ctfd-challenges')
             
-            # Determine if this challenge should use subdomain routing
-            # Only for HTTP/web challenges
-            use_subdomain = (
-                subdomain_enabled and 
-                subdomain_base_domain and
-                challenge.container_connection_type in ('http', 'https', 'web')
-            )
+            # Labelled endpoints, in admin order
+            endpoints = challenge.get_endpoints()
+            ssh_username = challenge.get_ssh_username()
+
+            # Subdomain routing applies to http endpoints only; ssh/tcp/https
+            # endpoints keep a published host port (host:port) either way.
+            routed = []
+            if subdomain_enabled and subdomain_base_domain:
+                routed = [e for e in endpoints if e['protocol'] == 'http']
+            use_subdomain = bool(routed)
+            published = [e for e in endpoints if e not in routed]
             
             # Retry loop for race conditions (max 5 retries)
             max_retries = 5
             import time
             
             for attempt in range(max_retries):
+                allocated = []
                 try:
-                    # 1. Allocate ports
-                    host_port = None
-                    ports_map = None
-                    
-                    if challenge.internal_ports:
-                        try:
-                            int_ports = [int(p.strip()) for p in challenge.internal_ports.split(',') if p.strip()]
-                            if int_ports:
-                                allocated = self.port_manager.allocate_ports(len(int_ports))
-                                ports_map = dict(zip([str(p) for p in int_ports], allocated))
-                                # Use the first one as primary for fallback/compatibility
-                                host_port = allocated[0]
-                        except Exception as e:
-                            logger.error(f"Failed to parse/allocate internal_ports: {e}")
-                            raise
-                    
-                    if not ports_map:
-                        # Fallback to single port
-                        host_port = self.port_manager.allocate_port()
-                        ports_map = {str(challenge.internal_port): host_port}
+                    # 1. Allocate host ports for the published endpoints
+                    if published:
+                        allocated = self.port_manager.allocate_ports(len(published))
+                    ports_map = {ports_map_key(e): ext for e, ext in zip(published, allocated)}
+                    # First published port: legacy "port" field for older clients
+                    host_port = allocated[0] if allocated else None
 
-                    
-
-                    
                     # 2. Get connection host
                     connection_host = ContainerConfig.get('connection_host', 'localhost')
 
                     # 3. Determine Network
                     # HYBRID STRATEGY:
-                    # - Subdomain: Use shared 'ctfd-challenges' (ICC=True) so Traefik can route
-                    # - HostType: Use shared 'ctfd-isolated' (ICC=False) for strict isolation
-                    
+                    # - Subdomain: shared network (ICC on) so Traefik can route
+                    # - Port mode: shared 'ctfd-isolated' (ICC=False) for strict isolation
                     target_network = subdomain_network if use_subdomain else 'ctfd-isolated'
                     
-                    if not use_subdomain:
+                    if use_subdomain:
+                        # Traefik joins this network (docker-compose.*.yml);
+                        # create it if the admin has not, so the first
+                        # subdomain instance does not fail on a missing network
+                        self.docker.create_network(name=subdomain_network, driver='bridge')
+                    else:
                         # Ensure isolated network exists with ICC=False
                         self.docker.create_network(
                             name='ctfd-isolated',
@@ -253,21 +347,23 @@ class ContainerService:
                             options={'com.docker.network.bridge.enable_icc': 'false'}
                         )
                     
-                    # 3. Generate subdomain if enabled
+                    # 3. Subdomains: the first http endpoint gets c-<hex>, the
+                    # others c-<hex>-<label> (one DNS level, as Cloudflare's
+                    # free certificates require)
                     subdomain = None
                     full_hostname = None
+                    routed_hosts = {}
                     if use_subdomain:
-                        # Generate random 16-char subdomain with prefix format for Cloudflare Free SSL
-                        # Format: c-{random}.domain.com (single level, compatible with free SSL)
                         subdomain = f"c-{uuid_module.uuid4().hex[:16]}"
-                        full_hostname = f"{subdomain}.{subdomain_base_domain}"
+                        for i, e in enumerate(routed):
+                            name = subdomain if i == 0 else f"{subdomain}-{label_slug(e['label'])}"
+                            routed_hosts[e['label']] = f"{name}.{subdomain_base_domain}"
+                        full_hostname = routed_hosts[routed[0]['label']]
                         logger.info(f"Generated subdomain: {full_hostname}")
                     
                     # 4. Create Docker container
                     # Generate container name: challengename_accountid
-                    import re
-                    # Sanitize challenge name (only alphanumeric and hyphens)
-                    safe_name = re.sub(r'[^a-zA-Z0-9-]', '', challenge.name.replace(' ', '-').lower())
+                    safe_name = container_base_name(challenge.name)
                     # Include the instance UUID so retries / leftover containers
                     # never collide on the container name (409 name conflict)
                     container_name = f"{safe_name}_{instance.account_id}_{instance.uuid[:8]}"
@@ -285,43 +381,20 @@ class ContainerService:
                         'ctfd.expires_at': str(instance.expires_at.timestamp())
                     }
                     
-                    # Add Traefik labels if subdomain routing is enabled
+                    # Traefik router + service per routed (http) endpoint
                     if use_subdomain:
                         labels.update({
                             'traefik.enable': 'true',
                             'traefik.docker.network': subdomain_network,
                         })
-                        
-                        # Handle multiple ports
-                        target_ports = [challenge.internal_port]
-                        if challenge.internal_ports:
-                            # If explicit multiple ports defined
-                            try:
-                                pt_list = [int(p.strip()) for p in challenge.internal_ports.split(',') if p.strip()]
-                                if pt_list:
-                                    target_ports = pt_list
-                            except:
-                                pass
-                                
-                        for p in target_ports:
-                            # Router name must be unique per port
-                            # Format: ctfd-{uuid}-{port}
-                            port_suffix = f"-{p}" if str(p) != str(challenge.internal_port) else ""
-                            router_name = f"ctfd-{instance.uuid[:8]}{port_suffix}"
-                            
-                            # Subdomain: 
-                            # Main port = random-uuid
-                            # Other ports = random-uuid-port
-                            current_subdomain = subdomain if str(p) == str(challenge.internal_port) else f"{subdomain}-{p}"
-                            current_hostname = f"{current_subdomain}.{subdomain_base_domain}"
-                            
-                            current_service_name = f"{router_name}-service"
-
+                        for e in routed:
+                            router_name = f"ctfd-{instance.uuid[:8]}-{label_slug(e['label'])}"
+                            service_name = f"{router_name}-service"
                             labels.update({
-                                f'traefik.http.routers.{router_name}.rule': f'Host(`{current_hostname}`)',
+                                f'traefik.http.routers.{router_name}.rule': f"Host(`{routed_hosts[e['label']]}`)",
                                 f'traefik.http.routers.{router_name}.entrypoints': 'web',
-                                f'traefik.http.routers.{router_name}.service': current_service_name,
-                                f'traefik.http.services.{current_service_name}.loadbalancer.server.port': str(p),
+                                f'traefik.http.routers.{router_name}.service': service_name,
+                                f'traefik.http.services.{service_name}.loadbalancer.server.port': str(e['port']),
                             })
 
                     cap_list = []
@@ -334,8 +407,6 @@ class ContainerService:
 
                     result = self.docker.create_container(
                         image=challenge.image,
-                        internal_port=challenge.internal_port,
-                        host_port=host_port,
                         ports=ports_map,
                         command=command,
                         environment={'FLAG': flag},
@@ -345,7 +416,6 @@ class ContainerService:
                         name=container_name,
                         labels=labels,
                         network=target_network,
-                        use_traefik=use_subdomain,
                         
                         cap_add=cap_list if cap_list else None,
                         cap_drop=['ALL'] if getattr(challenge, 'drop_all_caps', True) else None,
@@ -361,61 +431,34 @@ class ContainerService:
                             f"Container failed to start: {detail}"
                         )
 
-                    # 5. Update instance
+                    # 5. Update instance: endpoints are built once, here, in
+                    # admin order (a list: JSON objects lose key order)
                     instance.container_id = result['container_id']
                     instance.connection_port = host_port
                     instance.connection_ports = ports_map
-                    
+                    endpoint_views = []
+                    for e in endpoints:
+                        if e in routed:
+                            endpoint_views.append(endpoint_view(
+                                e, connection_host, None, subdomain_host=routed_hosts[e['label']]))
+                        else:
+                            endpoint_views.append(endpoint_view(
+                                e, connection_host, ports_map[ports_map_key(e)], ssh_username))
+
+                    instance.connection_host = connection_host if published else full_hostname
+                    instance.connection_info = {
+                        'type': challenge.container_connection_type,
+                        'info': challenge.container_connection_info,
+                        'endpoints': endpoint_views,
+                    }
                     if use_subdomain:
-                        # For subdomain routing: store URLs
-                        urls = []
-                        
-                        # Primary port (first one) gets the base subdomain
-                        # Others get base-port
-                        primary_port = str(challenge.internal_port)
-                        
-                        # We need to reconstruct the map of internal_port -> subdomain
-                        # Actually we already have internal ports from challenge.internal_ports logic above,
-                        # but let's be robust.
-                        
-                        # If we have multiple ports, we generated multiple rules above.
-                        # We need to store them in connection_info so frontend can display them.
-                        
-                        # Re-calculate ports list for consistent ordering
-                        target_ports = [challenge.internal_port]
-                        if challenge.internal_ports:
-                             pt_list = [int(p.strip()) for p in challenge.internal_ports.split(',') if p.strip()]
-                             if pt_list:
-                                target_ports = pt_list
-
-                        for p in target_ports:
-                            p_str = str(p)
-                            # Logic must match label generation
-                            if p_str == str(challenge.internal_port):
-                                s_name = subdomain
-                            else:
-                                s_name = f"{subdomain}-{p}"
-                            
-                            f_hostname = f"{s_name}.{subdomain_base_domain}"
-                            urls.append({
-                                'port': p,
-                                'url': f"https://{f_hostname}"
-                            })
-
-                        instance.connection_host = full_hostname # Keep primary for backward compat
-                        instance.connection_info = {
+                        # Older clients read the routed URLs from here
+                        instance.connection_info.update({
                             'type': 'url_list',
-                            'urls': urls,
                             'subdomain': subdomain,
-                            'info': challenge.container_connection_info
-                        }
-                    else:
-                        # For port-based routing: store host:port
-                        instance.connection_host = connection_host
-                        instance.connection_info = {
-                            'type': challenge.container_connection_type,
-                            'info': challenge.container_connection_info
-                        }
+                            'urls': [{'port': e['port'], 'url': f"https://{routed_hosts[e['label']]}"}
+                                     for e in routed],
+                        })
                     
                     instance.status = 'running'
                     instance.started_at = datetime.utcnow()
@@ -452,14 +495,20 @@ class ContainerService:
                         }
                     )
                     
+                    # The instance row now holds the ports: drop the locks
+                    self.port_manager.release_ports(allocated)
+
                     # Success: break loop
                     break
                     
-                except NonRetryableProvisionError:
-                    # Retrying cannot help (the container itself is broken) -
-                    # propagate straight to the outer handler.
+                except (NonRetryableProvisionError, DockerUnavailable):
+                    # Retrying cannot help (the container itself is broken, or
+                    # the Docker host is gone) - propagate to the outer handler.
+                    self.port_manager.release_ports(allocated)
                     raise
                 except Exception as e:
+                    # Free this attempt's ports (a retry draws new ones)
+                    self.port_manager.release_ports(allocated)
                     logger.warning(f"Attempt {attempt+1}/{max_retries} failed: {e}")
                     # If this was the last attempt, re-raise the exception
                     if attempt == max_retries - 1:
@@ -477,8 +526,9 @@ class ContainerService:
         except Exception as e:
             logger.error(f"Error provisioning container: {e}")
             
-            # Send notification
-            if self.notification_service:
+            # Send notification (an unreachable Docker host is reported by the
+            # rate-limited infrastructure alert instead, not once per click)
+            if self.notification_service and not isinstance(e, DockerUnavailable):
                  self.notification_service.notify_error("Container Provisioning", str(e))
 
             instance.status = 'error'
@@ -494,12 +544,12 @@ class ContainerService:
         - published ports allocated from the port manager
         - FLAG env + {FLAG} substitution in every service
         """
-        import re
         from ..models.config import ContainerConfig
-        from .compose_parser import parse_compose, get_entry_service
+        from ..utils.compose import compose_endpoints, get_entry_service, parse_compose
 
         services = parse_compose(challenge.compose_yaml)
         entry = get_entry_service(services)
+        endpoints = compose_endpoints(services, challenge.container_connection_type)
 
         network_name = f"ctfd-inst-{instance.uuid[:8]}"
         if not self.docker.create_network(
@@ -509,17 +559,17 @@ class ContainerService:
         ):
             raise Exception(f"Failed to create instance network {network_name}")
 
-        # Allocate host ports for every published container port.
-        # connection_ports keys are 'service:port' (two services may both use 80).
-        publish = [(svc['name'], port) for svc in services for port in svc['ports']]
-        allocated = self.port_manager.allocate_ports(len(publish))
+        # Allocate host ports for every endpoint (labelled or not), in the
+        # order of the compose file. connection_ports keys are 'service:port'
+        # (two services may both use 80).
+        allocated = self.port_manager.allocate_ports(len(endpoints))
         ports_map = {}
         per_service_ports = {}
-        for (svc_name, port), host_port in zip(publish, allocated):
-            ports_map[f"{svc_name}:{port}"] = host_port
-            per_service_ports.setdefault(svc_name, {})[str(port)] = host_port
+        for endpoint, host_port in zip(endpoints, allocated):
+            ports_map[ports_map_key(endpoint)] = host_port
+            per_service_ports.setdefault(endpoint['service'], {})[str(endpoint['port'])] = host_port
 
-        safe_name = re.sub(r'[^a-zA-Z0-9-]', '', challenge.name.replace(' ', '-').lower())
+        safe_name = container_base_name(challenge.name)
 
         security_options = []
         if getattr(challenge, 'no_new_privileges', True):
@@ -569,28 +619,34 @@ class ContainerService:
                 raise NonRetryableProvisionError(f"Compose service failed to start: {detail}")
 
         except Exception:
-            # Roll back the partial deployment: containers + network
+            # Roll back the partial deployment: containers + network + ports
             for cid in container_ids:
                 try:
                     self.docker.stop_container(cid)
                 except Exception:
                     pass
             self.docker.remove_network(network_name)
+            self.port_manager.release_ports(allocated)
             raise
 
         # Success: update instance
         instance.container_id = entry_container_id
         instance.container_ids = container_ids
-        instance.connection_host = ContainerConfig.get('connection_host', 'localhost')
+        connection_host = ContainerConfig.get('connection_host', 'localhost')
+        ssh_username = challenge.get_ssh_username()
+        instance.connection_host = connection_host
         instance.connection_port = ports_map[f"{entry['name']}:{entry['ports'][0]}"]
         instance.connection_ports = ports_map
         instance.connection_info = {
             'type': challenge.container_connection_type,
-            'info': challenge.container_connection_info
+            'info': challenge.container_connection_info,
+            'endpoints': [endpoint_view(e, connection_host, ports_map[ports_map_key(e)], ssh_username)
+                          for e in endpoints],
         }
         instance.status = 'running'
         instance.started_at = datetime.utcnow()
         db.session.commit()
+        self.port_manager.release_ports(allocated)
 
         # Schedule expiration in Redis (for accurate killing)
         try:
@@ -636,10 +692,10 @@ class ContainerService:
         # Check renewal limit
         max_renewals = challenge.get_max_renewals()
         if instance.renewal_count >= max_renewals:
-            raise Exception(f"Maximum renewals ({max_renewals}) reached")
+            raise RenewalLimitReached(f"Maximum renewals ({max_renewals}) reached")
         
-        # Extend expiration by 5 minutes (fixed)
-        extend_minutes = 5
+        # Extend expiration by the configured amount (default 5 minutes)
+        extend_minutes = challenge.get_renew_minutes()
         instance.extend_expiration(extend_minutes)
         instance.last_accessed_at = datetime.utcnow()
         
@@ -651,7 +707,7 @@ class ContainerService:
             if redis_expiration_service:
                 redis_expiration_service.extend_expiration(
                     instance.uuid,
-                    extend_minutes * 60  # 5 minutes = 300 seconds
+                    extend_minutes * 60
                 )
         except Exception as e:
             logger.warning(f"Failed to extend Redis expiration: {e}")
@@ -749,18 +805,17 @@ class ContainerService:
             
             instance.stopped_at = datetime.utcnow()
             
-            # Handle flag based on reason (only for random flag mode)
+            # Random flags of an instance that stopped unsolved are
+            # invalidated, not deleted: a late submission then gets "This
+            # flag has expired" instead of "Incorrect", and an old flag
+            # passed to another account is still recognised as reuse. A new
+            # instance always gets a fresh flag (generate_unique_flag).
             if reason != 'solved':
-                # Get challenge to check flag mode
-                challenge = ContainerChallenge.query.get(instance.challenge_id)
-                if challenge and challenge.flag_mode == 'random':
-                    from ..models.flag import ContainerFlag
-                    flag = ContainerFlag.query.filter_by(instance_id=instance.id).first()
-                    if flag:
-                        # Delete flag instead of invalidating to prevent duplicate hash issues
-                        # when user recreates container
-                        db.session.delete(flag)
-                        logger.info(f"Deleted temporary flag for instance {instance.uuid}")
+                from ..models.flag import ContainerFlag
+                for flag in ContainerFlag.query.filter_by(instance_id=instance.id,
+                                                          flag_status='temporary').all():
+                    flag.invalidate()
+                    logger.info(f"Invalidated temporary flag for instance {instance.uuid}")
             
             db.session.commit()
             
@@ -975,6 +1030,10 @@ class ContainerService:
                         instance_id=instance.id,
                         flag_status='invalidated'
                     ).delete()
+                    # Keep the audit trail: detach entries instead of letting the
+                    # foreign key cascade delete them with the instance
+                    ContainerAuditLog.query.filter_by(instance_id=instance.id).update(
+                        {'instance_id': None}, synchronize_session=False)
                     
                     db.session.delete(instance)
                     db.session.commit()
@@ -995,8 +1054,10 @@ class ContainerService:
             self.notification_service.notify_infra(
                 'docker_down',
                 '🔴 Docker Unreachable',
-                'The Docker daemon is not responding - no new challenge instances can start.',
-                fields=[{'name': 'Socket', 'value': str(getattr(self.docker, 'base_url', 'unknown')), 'inline': True}]
+                'The Docker daemon is not responding - no new challenge instances can start. '
+                'The plugin keeps reconnecting on its own.',
+                fields=[{'name': 'Socket', 'value': str(getattr(self.docker, 'base_url', 'unknown')), 'inline': True},
+                        {'name': 'Last error', 'value': str(getattr(self.docker, 'last_error', '') or 'unknown')[:200], 'inline': False}]
             )
             return
 
@@ -1017,8 +1078,12 @@ class ContainerService:
         except Exception as e:
             logger.warning(f"Infra check (ports) failed: {e}")
 
-    def _create_audit_log(self, event_type, **kwargs):
-        """Create audit log entry"""
+    def _create_audit_log(self, event_type, commit=True, **kwargs):
+        """
+        Create audit log entry. Committed right away by default: several
+        callers add the entry after their own last commit, and an entry that
+        is only added to the session is lost when the request ends.
+        """
         log = ContainerAuditLog(
             event_type=event_type,
             ip_address=request.remote_addr if request else None,
@@ -1026,3 +1091,9 @@ class ContainerService:
             **kwargs
         )
         db.session.add(log)
+        if commit:
+            try:
+                db.session.commit()
+            except Exception as e:
+                db.session.rollback()
+                logger.warning(f"Could not write audit entry {event_type}: {e}")

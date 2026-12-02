@@ -119,7 +119,7 @@
 	<label>
 		Connect type<br>
 		<small class="form-text text-muted">
-			Connect via HTTP or TCP
+			Default protocol for ports written without one (and how older instances are shown)
 		</small>
 	</label>
 	<select type="text" class="form-control" name="connection_type" placeholder="Connect via" id="connect-type"
@@ -128,21 +128,35 @@
 		<option value="http">Web (HTTP)</option>
 		<option value="tcp">TCP (Netcat)</option>
 		<option value="ssh">TCP (SSH)</option>
+		<option value="https">Web (HTTPS)</option>
 	</select>
 </div>
 
 <div class="form-group">
 	<label>
-		Internal Port(s)<br>
+		Ports<br>
 		<small class="form-text text-muted">
-			Internal container ports to expose (comma separated, e.g. "80,22")
+			<code>label:port:protocol</code>, comma separated, in the order players should see them,
+			e.g. <code>terminal:7681:http, ssh:22:ssh, web:80:http</code>. Protocols: http, https, ssh, tcp.
+			Labels: up to 20 letters, digits, <code>-</code> or <code>_</code> (players see <code>_</code> as a space).
+			Plain <code>80,22</code> still works: labels and protocols are then filled in from the port
+			(22 ssh, 80 http, 443 https) or the connect type.
 		</small>
 	</label>
-	<input type="text" class="form-control" name="internal_ports"
-		value="{{ challenge.internal_ports or challenge.internal_port }}"
-		oninput="document.getElementById('internal_port_hidden').value = this.value.split(',')[0].trim() || '22'"
-		required>
-	<input type="hidden" name="internal_port" id="internal_port_hidden" value="{{ challenge.internal_port }}">
+	<input type="text" class="form-control" name="port_spec" placeholder="web:80:http, ssh:22:ssh"
+		autocomplete="off" spellcheck="false" maxlength="400"
+		value="{{ challenge.port_spec or challenge.internal_ports or challenge.internal_port }}" required>
+</div>
+
+<div class="form-group">
+	<label>
+		SSH Username (Optional)<br>
+		<small class="form-text text-muted">
+			User in the <code>ssh user@host -p PORT</code> command shown for ssh ports. Default: <code>ctf</code>.
+		</small>
+	</label>
+	<input type="text" class="form-control" name="ssh_username" placeholder="ctf" maxlength="32"
+		autocomplete="off" spellcheck="false" value="{{ challenge.ssh_username or '' }}">
 </div>
 
 <div class="form-group">
@@ -161,7 +175,7 @@
 		<small class="form-text text-muted">
 			Define multiple services that start together per instance (subset: image, command,
 			environment, ports, cap_add, depends_on). Services reach each other by name on a
-			dedicated network. When set, the Image/Port fields above are ignored. Clear to
+			dedicated network. When set, the Image/Ports fields above are ignored: label ports in the compose file instead, e.g. <code>ports: ["web:80:http", "ssh:22:ssh"]</code>. Clear to
 			return to single-image mode.
 		</small>
 	</label>
@@ -234,8 +248,6 @@
         <div>
             <strong style="color: #6c757d;">System & Kernel</strong>
             <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="SYS_PTRACE" id="cap_ptrace"><label for="cap_ptrace" title="Required for strace, gdb">SYS_PTRACE</label></div>
-            <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="SYS_MODULE" id="cap_module"><label for="cap_module" title="Insert/remove kernel modules">SYS_MODULE</label></div>
-            <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="SYS_TIME" id="cap_time"><label for="cap_time">SYS_TIME</label></div>
             <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="SYS_ADMIN" id="cap_sadmin"><label class="text-danger font-weight-bold" for="cap_sadmin" title="Effectively root on the host. Highly dangerous.">SYS_ADMIN</label></div>
         </div>
     </div>
@@ -270,10 +282,12 @@
 <script>
 	// Build flag pattern from existing values
 	document.addEventListener('DOMContentLoaded', function () {
-		const mode = "{{ challenge.flag_mode|default('static') }}";
-		const prefix = "{{ challenge.flag_prefix|default('CTF{') }}";
-		const suffix = "{{ challenge.flag_suffix|default('}') }}";
-		const length = "{{ challenge.random_flag_length|default(10)}}";
+		// tojson: the flag may contain quotes, "&" or "<" (HTML escaping
+		// inside a JS string would turn them into entities and change the flag)
+		const mode = {{ (challenge.flag_mode or 'static')|tojson }};
+		const prefix = {{ (challenge.flag_prefix or '')|tojson }};
+		const suffix = {{ (challenge.flag_suffix or '')|tojson }};
+		const length = {{ (challenge.random_flag_length or 0)|int|tojson }};
 
 		let pattern = '';
 		if (mode === 'random' && length > 0) {
@@ -288,8 +302,8 @@
 
 <!-- Hidden fields (auto-filled by JavaScript) -->
 <input type="hidden" id="flag_mode" name="flag_mode" value="{{ challenge.flag_mode|default('static') }}" />
-<input type="hidden" id="flag_prefix" name="flag_prefix" value="{{ challenge.flag_prefix|default('CTF{') }}" />
-<input type="hidden" id="flag_suffix" name="flag_suffix" value="{{ challenge.flag_suffix|default('}') }}" />
+<input type="hidden" id="flag_prefix" name="flag_prefix" value="{{ challenge.flag_prefix or '' }}" />
+<input type="hidden" id="flag_suffix" name="flag_suffix" value="{{ challenge.flag_suffix or '' }}" />
 <input type="hidden" id="random_flag_length" name="random_flag_length"
 	value="{{ challenge.random_flag_length|default(0) }}" />
 

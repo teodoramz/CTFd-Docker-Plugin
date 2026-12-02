@@ -164,39 +164,30 @@ class ContainerChallengeType(BaseChallenge):
     @classmethod
     def read(cls, challenge):
         """
-        Read challenge data for frontend
-        
-        Args:
-            challenge: ContainerChallenge object
-        
-        Returns:
-            Challenge data dict
+        Read challenge data for the frontend.
+
+        CTFd serves this to players at GET /api/v1/challenges/<id>, so the
+        container settings (image, compose YAML, capabilities, limits, ...)
+        are only included for admins, who need them in the update form.
         """
-        data = {
-            "id": challenge.id,
-            "name": challenge.name,
-            "value": challenge.value,
-            "description": challenge.description,
-            "category": challenge.category,
-            "state": challenge.state,
-            "max_attempts": challenge.max_attempts,
-            "type": challenge.type,
-            "type_data": {
-                "id": cls.id,
-                "name": cls.name,
-                "templates": cls.templates,
-                "scripts": cls.scripts,
-            },
-            # Container specific
+        from CTFd.utils.user import is_admin
+        from .utils.payload import challenge_payload
+
+        base = super().read(challenge)
+        container = {
             "image": challenge.image,
             "internal_port": challenge.internal_port,
             "internal_ports": challenge.internal_ports,
+            "command": challenge.command,
             "compose_yaml": challenge.compose_yaml,
             "connection_type": challenge.container_connection_type,
             "connection_info": challenge.container_connection_info,
             "timeout_minutes": challenge.timeout_minutes,
             "max_renewals": challenge.max_renewals,
             "flag_mode": challenge.flag_mode,
+            "flag_prefix": challenge.flag_prefix,
+            "flag_suffix": challenge.flag_suffix,
+            "random_flag_length": challenge.random_flag_length,
             # Security capabilities (needed so the update form reflects saved values)
             "capabilities": challenge.capabilities,
             "drop_all_caps": challenge.drop_all_caps,
@@ -210,7 +201,7 @@ class ContainerChallengeType(BaseChallenge):
             "minimum": challenge.container_minimum,
             "decay": challenge.container_decay,
         }
-        return data
+        return challenge_payload(base, container, admin=is_admin())
     
     @classmethod
     def update(cls, challenge, request):

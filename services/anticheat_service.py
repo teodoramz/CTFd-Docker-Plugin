@@ -8,6 +8,7 @@ from CTFd.models import db
 from ..models.flag import ContainerFlag, ContainerFlagAttempt
 from ..models.audit import ContainerAuditLog
 from .flag_service import FlagService
+from ..utils.flag_check import check_random, INCORRECT, EXPIRED, REUSE
 
 logger = logging.getLogger(__name__)
 
@@ -98,31 +99,25 @@ class AntiCheatService:
                 logger.info(f"Account {account_id} submitted incorrect static flag for challenge {challenge_id}")
                 return (False, "Incorrect", False)
         
-        # RANDOM FLAG: Check in database
-        flag_record = ContainerFlag.query.filter_by(flag_hash=flag_hash).first()
-        
-        # Flag does not exist → wrong
-        if not flag_record:
+        # RANDOM FLAG: look the hash up among the flags issued for THIS
+        # challenge only. A flag issued for another challenge must never solve
+        # this one (and is not treated as reuse either).
+        def lookup(h, cid):
+            return ContainerFlag.query.filter_by(flag_hash=h, challenge_id=cid).first()
+
+        verdict, flag_record = check_random(flag_hash, challenge_id, account_id, lookup)
+
+        if verdict.kind in (INCORRECT, EXPIRED):
             attempt.is_correct = False
             attempt.is_cheating = False
             db.session.add(attempt)
             db.session.commit()
-            
-            logger.info(f"Account {account_id} submitted non-existent flag for challenge {challenge_id}")
-            return (False, "Incorrect", False)
-        
-        # 5. Flag invalidated → expired
-        if flag_record.flag_status == 'invalidated':
-            attempt.is_correct = False
-            attempt.is_cheating = False
-            db.session.add(attempt)
-            db.session.commit()
-            
-            logger.info(f"Account {account_id} submitted invalidated flag for challenge {challenge_id}")
-            return (False, "This flag has expired", False)
-        
-        # 6. Flag belongs to different account → CHEATING
-        if flag_record.account_id != account_id:
+
+            logger.info(f"Account {account_id} submitted a {verdict.kind} flag for challenge {challenge_id}")
+            return (False, verdict.message, False)
+
+        # Flag belongs to a different account → CHEATING
+        if verdict.kind == REUSE:
             attempt.is_correct = False
             attempt.is_cheating = True
             attempt.flag_owner_account_id = flag_record.account_id

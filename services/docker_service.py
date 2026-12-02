@@ -12,6 +12,7 @@ from typing import Optional, Dict, Any
 from urllib.parse import urlparse
 
 from ..utils.backoff import Backoff
+from ..utils.caps import filter_caps
 from ..utils.errors import DockerUnavailable
 
 logger = logging.getLogger(__name__)
@@ -254,26 +255,11 @@ class DockerService:
             # ==========================================
             # SECURITY: CAPABILITIES WHITELIST FILTER
             # ==========================================
-            ALLOWED_CAPS = {
-                'CHOWN', 'SETUID', 'SETGID', 'SYS_CHROOT', 'AUDIT_WRITE',
-                'DAC_READ_SEARCH', 'DAC_OVERRIDE', 'NET_ADMIN', 'NET_RAW',
-                'NET_BIND_SERVICE', 'SYS_PTRACE', 'SYS_MODULE', 'SYS_TIME',
-                'KILL', 'SYS_ADMIN'
-            }
-            
-            safe_cap_add = None
-            if cap_add:
-                safe_cap_add = []
-                for cap in cap_add:
-                    clean_cap = str(cap).strip().upper()
-                    if clean_cap in ALLOWED_CAPS:
-                        safe_cap_add.append(clean_cap)
-                    else:
-                        logger.warning(f"SECURITY ALERT: Dropped unauthorized Docker capability -> {clean_cap}")
-                
-                # If the list is empty after filtering, set back to None
-                if not safe_cap_add:
-                    safe_cap_add = None
+            # (see utils/caps.py for what is allowed and why)
+            allowed_caps, dropped_caps = filter_caps(cap_add)
+            for cap in dropped_caps:
+                logger.warning(f"SECURITY ALERT: Dropped unauthorized Docker capability -> {cap}")
+            safe_cap_add = allowed_caps or None
             # ==========================================
 
             # CPU quota calculation

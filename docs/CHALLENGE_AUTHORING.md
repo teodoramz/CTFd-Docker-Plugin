@@ -55,10 +55,13 @@ only what the image needs — the server enforces this whitelist:
 ```
 AUDIT_WRITE, CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, KILL, NET_ADMIN,
 NET_BIND_SERVICE, NET_RAW, SETGID, SETUID, SYS_ADMIN, SYS_CHROOT,
-SYS_MODULE, SYS_PTRACE, SYS_TIME
+SYS_PTRACE
 ```
 
-Anything else is silently dropped (and logged). Typical sets:
+Anything else is silently dropped (and logged). `SYS_MODULE` and `SYS_TIME`
+are not available: they act on the Docker host itself (kernel modules, the
+host clock), not on the container. Avoid `SYS_ADMIN` unless the challenge
+cannot work without it. Typical sets:
 
 | Image type | Capabilities |
 |------------|-------------|

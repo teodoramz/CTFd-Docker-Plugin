@@ -495,14 +495,20 @@ class ContainerService:
                         }
                     )
                     
+                    # The instance row now holds the ports: drop the locks
+                    self.port_manager.release_ports(allocated)
+
                     # Success: break loop
                     break
                     
                 except (NonRetryableProvisionError, DockerUnavailable):
                     # Retrying cannot help (the container itself is broken, or
                     # the Docker host is gone) - propagate to the outer handler.
+                    self.port_manager.release_ports(allocated)
                     raise
                 except Exception as e:
+                    # Free this attempt's ports (a retry draws new ones)
+                    self.port_manager.release_ports(allocated)
                     logger.warning(f"Attempt {attempt+1}/{max_retries} failed: {e}")
                     # If this was the last attempt, re-raise the exception
                     if attempt == max_retries - 1:
@@ -613,13 +619,14 @@ class ContainerService:
                 raise NonRetryableProvisionError(f"Compose service failed to start: {detail}")
 
         except Exception:
-            # Roll back the partial deployment: containers + network
+            # Roll back the partial deployment: containers + network + ports
             for cid in container_ids:
                 try:
                     self.docker.stop_container(cid)
                 except Exception:
                     pass
             self.docker.remove_network(network_name)
+            self.port_manager.release_ports(allocated)
             raise
 
         # Success: update instance
@@ -639,6 +646,7 @@ class ContainerService:
         instance.status = 'running'
         instance.started_at = datetime.utcnow()
         db.session.commit()
+        self.port_manager.release_ports(allocated)
 
         # Schedule expiration in Redis (for accurate killing)
         try:

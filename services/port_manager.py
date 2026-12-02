@@ -4,6 +4,12 @@ Port Manager - Manage port allocation
 import logging
 from CTFd.models import db
 from ..models.config import ContainerConfig
+from ..utils.port_alloc import choose_ports
+
+#: How long a port stays reserved while a container is being provisioned
+#: (covers a slow docker run plus startup verification). Released right
+#: after the instance is stored, or when provisioning fails.
+PORT_LOCK_TTL = 120
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +95,7 @@ class PortManager:
             logger.warning(f"Failed to get Redis client: {e}")
             return None
 
-    def lock_port(self, port: int, ttl: int = 60) -> bool:
+    def lock_port(self, port: int, ttl: int = PORT_LOCK_TTL) -> bool:
         """
         Try to lock a port using Redis
         
@@ -113,49 +119,38 @@ class PortManager:
             return True  # Fail open if Redis errors
 
     def allocate_port(self) -> int:
-        """
-        Allocate next available port with Redis locking
-        """
-        start, end = self._get_port_range()
-        used_ports = self._get_used_ports()
-        
-        # Try to find available port
-        for port in range(start, end + 1):
-            if port not in used_ports:
-                # Try to claim with Redis
-                if self.lock_port(port):
-                    logger.info(f"Allocated port {port}")
-                    return port
-        
-        raise Exception(f"No available ports in range {start}-{end}")
+        """Allocate one available port (Redis-locked)"""
+        return self.allocate_ports(1)[0]
 
     def allocate_ports(self, count: int) -> list:
         """
-        Allocate multiple available ports with Redis locking
+        Allocate ``count`` distinct available ports, in random order, with
+        Redis locking. On failure the ports reserved so far are released.
         """
         start, end = self._get_port_range()
-        used_ports = self._get_used_ports()
-        allocated = []
-        
-        # Try to find available ports
-        for port in range(start, end + 1):
-            if port not in used_ports:
-                if self.lock_port(port):
-                    allocated.append(port)
-                    if len(allocated) == count:
-                        logger.info(f"Allocated ports {allocated}")
-                        return allocated
-        
-        # Release if we couldn't get enough
-        # (Though current implementation relies on TTL expiry)
-        raise Exception(f"Not enough available ports in range {start}-{end}")
-    
+        try:
+            ports = choose_ports(start, end, self._get_used_ports(), count,
+                                 self.lock_port, self.release_port)
+        except ValueError as e:
+            raise Exception(str(e))
+        logger.info(f"Allocated ports {ports}")
+        return ports
+
     def release_port(self, port: int):
-        """Release port lock"""
-        logger.info(f"Released port {port}")
-        # The Redis lock expires automatically via TTL (60s, covering the whole
-        # provisioning window incl. startup verification); after that the port
-        # is tracked purely via active instances in the database.
+        """Drop the Redis reservation of a port (the DB rows track it from then on)"""
+        if not port:
+            return
+        redis = self.get_redis_client()
+        if not redis:
+            return
+        try:
+            redis.delete(f"port_lock:{port}")
+        except Exception as e:
+            logger.warning(f"Failed to release port {port}: {e}")
+
+    def release_ports(self, ports):
+        for port in set(p for p in (ports or []) if p):
+            self.release_port(port)
     
     def get_available_count(self) -> int:
         """Get number of available ports"""

@@ -13,7 +13,8 @@ from CTFd.utils import get_config
 from CTFd.models import db
 from ..models.instance import ContainerInstance
 from ..models.challenge import ContainerChallenge
-from ..utils.errors import ContainerError
+from ..utils.access import is_playable
+from ..utils.errors import ChallengeLocked, ChallengeUnavailable, ContainerError
 
 import logging
 logger = logging.getLogger(__name__)
@@ -47,6 +48,40 @@ def error_response(e, action='process the request'):
         return jsonify({'error': str(e)}), e.status_code
     logger.error(f"Container route failed to {action}: {e}", exc_info=True)
     return jsonify({'error': f'Could not {action} - please try again, or contact an admin if it keeps failing.'}), 500
+
+
+def load_playable_challenge(challenge_id, account_id):
+    """
+    Load a container challenge the current player may start, renew or
+    restart. Hidden/locked challenges answer exactly like missing ones, so
+    their IDs cannot be probed; prerequisite-locked ones say so (CTFd shows
+    them on the board anyway). Admins may use every challenge.
+    """
+    from CTFd.models import Challenges, Solves
+    from CTFd.utils.config.visibility import challenges_visible
+    from CTFd.utils.user import is_admin
+
+    try:
+        challenge_id = int(challenge_id)
+    except (TypeError, ValueError):
+        raise ChallengeUnavailable('Challenge not found')
+
+    challenge = ContainerChallenge.query.get(challenge_id)
+    if not challenge:
+        raise ChallengeUnavailable('Challenge not found')
+
+    admin = is_admin()
+    if not admin and (challenge.state != 'visible' or not challenges_visible()):
+        raise ChallengeUnavailable('Challenge not found')
+
+    if challenge.requirements and not admin:
+        solved = [cid for (cid,) in Solves.query.with_entities(Solves.challenge_id)
+                  .filter_by(account_id=account_id).all()]
+        existing = [cid for (cid,) in Challenges.query.with_entities(Challenges.id).all()]
+        if not is_playable(challenge.state, challenge.requirements, solved, existing):
+            raise ChallengeLocked('This challenge is locked - solve its prerequisites first')
+
+    return challenge
 
 
 def get_account_id():
@@ -106,10 +141,9 @@ def request_container():
         user = get_current_user()
         account_id, is_team_mode = get_account_id()
         
-        # Check if challenge exists
-        challenge = ContainerChallenge.query.get(challenge_id)
-        if not challenge:
-            return jsonify({'error': 'Challenge not found'}), 404
+        # Challenge must exist, be visible and unlocked for this account
+        challenge = load_playable_challenge(challenge_id, account_id)
+        challenge_id = challenge.id
         
         # Check if already has running instance
         existing = ContainerInstance.query.filter_by(
@@ -286,6 +320,10 @@ def renew_container():
         
         user = get_current_user()
         account_id, _ = get_account_id()
+
+        # Renewing is refused once a challenge is hidden or locked
+        challenge = load_playable_challenge(challenge_id, account_id)
+        challenge_id = challenge.id
         
         instance = ContainerInstance.query.filter_by(
             challenge_id=challenge_id,
@@ -305,7 +343,7 @@ def renew_container():
         })
         
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return error_response(e, 'renew the container')
 
 
 @user_bp.route('/stop', methods=['POST'])
@@ -394,10 +432,9 @@ def restart_container():
         user = get_current_user()
         account_id, _ = get_account_id()
 
-        # Check if challenge exists
-        challenge = ContainerChallenge.query.get(challenge_id)
-        if not challenge:
-            return jsonify({'error': 'Challenge not found'}), 404
+        # Challenge must exist, be visible and unlocked for this account
+        challenge = load_playable_challenge(challenge_id, account_id)
+        challenge_id = challenge.id
 
         instance = ContainerInstance.query.filter_by(
             challenge_id=challenge_id,

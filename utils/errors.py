@@ -15,6 +15,11 @@ class ChallengeUnavailable(ContainerError):
     status_code = 404
 
 
+class ChallengeLocked(ContainerError):
+    """Visible challenge whose CTFd prerequisites are not solved yet."""
+    status_code = 403
+
+
 class AlreadySolved(ContainerError):
     status_code = 409
 

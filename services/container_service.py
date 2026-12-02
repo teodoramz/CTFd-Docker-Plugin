@@ -20,6 +20,7 @@ from ..utils.errors import (
     DockerUnavailable, ProvisioningBusy, RenewalLimitReached, StartInProgress,
 )
 from ..utils.limits import limit_message, parse_limit
+from ..utils.naming import container_base_name
 
 logger = logging.getLogger(__name__)
 
@@ -370,9 +371,7 @@ class ContainerService:
                     
                     # 4. Create Docker container
                     # Generate container name: challengename_accountid
-                    import re
-                    # Sanitize challenge name (only alphanumeric and hyphens)
-                    safe_name = re.sub(r'[^a-zA-Z0-9-]', '', challenge.name.replace(' ', '-').lower())
+                    safe_name = container_base_name(challenge.name)
                     # Include the instance UUID so retries / leftover containers
                     # never collide on the container name (409 name conflict)
                     container_name = f"{safe_name}_{instance.account_id}_{instance.uuid[:8]}"
@@ -600,7 +599,6 @@ class ContainerService:
         - published ports allocated from the port manager
         - FLAG env + {FLAG} substitution in every service
         """
-        import re
         from ..models.config import ContainerConfig
         from .compose_parser import parse_compose, get_entry_service
 
@@ -625,7 +623,7 @@ class ContainerService:
             ports_map[f"{svc_name}:{port}"] = host_port
             per_service_ports.setdefault(svc_name, {})[str(port)] = host_port
 
-        safe_name = re.sub(r'[^a-zA-Z0-9-]', '', challenge.name.replace(' ', '-').lower())
+        safe_name = container_base_name(challenge.name)
 
         security_options = []
         if getattr(challenge, 'no_new_privileges', True):

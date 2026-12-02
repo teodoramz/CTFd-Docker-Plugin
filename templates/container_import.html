@@ -103,6 +103,14 @@
 		return rows;
 	}
 
+	// Integer cell: empty or unparsable -> default; a real 0 stays 0
+	// (parseInt(x) || default turned decay 0 into 20).
+	function intOr(value, fallback) {
+		if (value === undefined || value === null || String(value).trim() === '') return fallback;
+		const n = parseInt(value, 10);
+		return Number.isNaN(n) ? fallback : n;
+	}
+
 	function parseBool(value) {
 		return ['true', '1', 'yes'].includes(String(value).trim().toLowerCase());
 	}
@@ -146,7 +154,7 @@
 
 			// Container-specific fields
 			image: data.image,
-			internal_port: parseInt(data.internal_port) || 22,
+			internal_port: intOr(data.internal_port, 22),
 			command: data.command || '',
 			connection_type: data.connection_type || 'ssh',
 			connection_info: data.connection_info || '',
@@ -181,7 +189,7 @@
 			challengeData.no_new_privileges = parseBool(data.no_new_privileges);
 		}
 		if (data.pids_limit) {
-			challengeData.pids_limit = parseInt(data.pids_limit) || 100;
+			challengeData.pids_limit = intOr(data.pids_limit, 100);
 		}
 
 		// Per-challenge resource overrides (empty = global defaults)
@@ -199,13 +207,13 @@
 
 		// Scoring
 		if (scoringType === 'dynamic') {
-			challengeData.initial = parseInt(data.initial) || 500;
-			challengeData.decay = parseInt(data.decay) || 20;
-			challengeData.minimum = parseInt(data.minimum) || 100;
+			challengeData.initial = intOr(data.initial, 500);
+			challengeData.decay = intOr(data.decay, 20);
+			challengeData.minimum = intOr(data.minimum, 100);
 			challengeData.decay_function = data.decay_function || 'logarithmic';
 			challengeData.value = challengeData.initial;
 		} else {
-			challengeData.value = parseInt(data.value) || 100;
+			challengeData.value = intOr(data.value, 100);
 		}
 
 		// Call CTFd API

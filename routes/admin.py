@@ -796,16 +796,14 @@ def update_config():
             ContainerConfig.set('docker_socket', docker_socket)
             
             # Reconnect Docker
-            docker_service.base_url = docker_socket
-            docker_service._connect()
+            docker_service.reconnect(docker_socket)
         else:
             # Local docker
             docker_socket = 'unix://var/run/docker.sock'
             ContainerConfig.set('docker_socket', docker_socket)
             
             # Reconnect Docker
-            docker_service.base_url = docker_socket
-            docker_service._connect()
+            docker_service.reconnect(docker_socket)
         
         return jsonify({'success': True})
         
@@ -939,6 +937,8 @@ def docker_health_check():
             return jsonify({
                 'connected': False,
                 'error': 'Cannot connect to Docker daemon',
+                'last_error': docker_service.last_error,
+                'retry_in_seconds': round(docker_service._backoff.seconds_until_retry()),
                 'socket': ContainerConfig.get('docker_socket', 'Not configured')
             })
         

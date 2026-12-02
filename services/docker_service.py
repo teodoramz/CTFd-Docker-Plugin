@@ -2,10 +2,17 @@
 Docker Service - Manage Docker containers
 """
 import docker
+import requests
 import logging
+import os
+import socket
 import threading
 from datetime import datetime
 from typing import Optional, Dict, Any
+from urllib.parse import urlparse
+
+from ..utils.backoff import Backoff
+from ..utils.errors import DockerUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +22,13 @@ class DockerService:
     Service to interact with Docker daemon
     """
     
+    #: Read timeout for API calls (seconds)
+    API_TIMEOUT = 30
+    #: How long the reachability probe may take before a reconnect attempt
+    #: is abandoned. Without it, a firewalled host makes paramiko wait for
+    #: the kernel's TCP connect timeout (minutes) inside a web request.
+    PROBE_TIMEOUT = 5
+
     def __init__(self, base_url='unix://var/run/docker.sock', deployment_id=None):
         """
         Initialize Docker client
@@ -27,47 +41,147 @@ class DockerService:
             deployment_id: Unique ID of this CTFd deployment. Stamped on every
                      container so multiple CTFd instances can safely share one
                      Docker host without touching each other's containers.
+
+        The connection is lazy and self-healing: if the Docker host is down
+        at startup, or the connection drops later, is_connected() reconnects
+        on its own with exponential backoff (2 s doubling to 60 s), so the
+        plugin recovers without restarting CTFd. Callers in between fail
+        fast instead of waiting for timeouts.
         """
         self.base_url = base_url
         self.deployment_id = deployment_id
         self.client = None
+        self.last_error = None
+        self._backoff = Backoff(initial=2, maximum=60)
+        self._reconnect_lock = threading.Lock()
         # Pull-status registry: image name -> {'status', 'detail', 'started_at'}
         # Guarded by _pull_lock because pulls run in background threads.
         self._pull_status = {}
         self._pull_lock = threading.Lock()
-        self._connect()
-    
-    def _connect(self):
-        """Connect to Docker daemon - Don't raise exception, just log warning"""
+        with self._reconnect_lock:
+            self._connect()
+
+    def _probe(self):
+        """
+        Cheap reachability check before docker-py (and paramiko) get involved.
+        Raises OSError when the daemon endpoint cannot be reached.
+        """
+        url = urlparse(self.base_url)
+        if url.scheme in ('unix', 'npipe', ''):
+            path = self.base_url.split('://', 1)[-1]
+            if not path.startswith('/'):
+                path = '/' + path
+            if url.scheme == 'unix' and not os.path.exists(path):
+                raise OSError(f"Docker socket {path} does not exist")
+            return
+        host, port = url.hostname, url.port
+        if url.scheme == 'ssh':
+            # The plugin connects through an alias written to ~/.ssh/config
+            # (HostName/Port live there), exactly as docker-py resolves it.
+            config_path = os.path.expanduser('~/.ssh/config')
+            if os.path.exists(config_path):
+                import paramiko
+                conf = paramiko.SSHConfig()
+                with open(config_path) as f:
+                    conf.parse(f)
+                host_config = conf.lookup(host)
+                host = host_config.get('hostname', host)
+                if port is None and host_config.get('port'):
+                    port = int(host_config['port'])
+            port = port or 22
+        elif port is None:
+            port = 2376 if url.scheme == 'https' else 2375
+        sock = socket.create_connection((host, port), timeout=self.PROBE_TIMEOUT)
+        sock.close()
+
+    def _connect(self) -> bool:
+        """
+        (Re)create the Docker client. Never raises: on failure the client
+        stays None, the error is kept in last_error and the next attempt is
+        scheduled by the backoff. Callers hold _reconnect_lock.
+        """
+        old, self.client = self.client, None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+
         try:
-            # Handle SSH connection
+            self._probe()
             if self.base_url.startswith('ssh://'):
                 logger.info(f"Attempting SSH connection to Docker: {self.base_url}")
-                # docker-py supports ssh:// URLs directly
-                # Format: ssh://user@host:port or ssh://user@host (default port 22)
-                # SSH keys will be used from ~/.ssh/ or SSH agent
-                self.client = docker.DockerClient(base_url=self.base_url, timeout=30)
-            else:
-                # Regular connection (Unix socket or TCP)
-                self.client = docker.DockerClient(base_url=self.base_url, timeout=10)
-            
-            self.client.ping()
+            # docker-py handles ssh:// URLs itself (keys and host aliases come
+            # from ~/.ssh), and unix:// / tcp:// directly.
+            client = docker.DockerClient(base_url=self.base_url, timeout=self.API_TIMEOUT)
+            client.ping()
+            self.client = client
+            self.last_error = None
+            self._backoff.succeeded()
             logger.info(f"Connected to Docker daemon at {self.base_url}")
+            return True
         except Exception as e:
-            logger.warning(f"Failed to connect to Docker: {e}")
-            logger.warning("Docker connection will be retried when needed. Configure in plugin settings.")
-            self.client = None
-            # Don't raise - allow plugin to load even if Docker is unavailable
-    
-    def is_connected(self) -> bool:
-        """Check if Docker is connected"""
-        if not self.client:
+            self.last_error = str(e) or e.__class__.__name__
+            delay = self._backoff.failed()
+            logger.warning(
+                f"Cannot reach Docker at {self.base_url}: {self.last_error} "
+                f"(next reconnect attempt in {delay:.0f}s)"
+            )
+            return False
+
+    def reconnect(self, base_url: Optional[str] = None) -> bool:
+        """Reconnect now, ignoring the backoff (admin saved new settings)."""
+        with self._reconnect_lock:
+            if base_url:
+                self.base_url = base_url
+            self._backoff.succeeded()
+            return self._connect()
+
+    def _try_reconnect(self) -> bool:
+        """Reconnect if the backoff allows it and nobody else is already trying."""
+        if not self._backoff.ready():
+            return False
+        if not self._reconnect_lock.acquire(blocking=False):
             return False
         try:
-            self.client.ping()
-            return True
-        except:
-            return False
+            if self.client is not None:
+                return True  # another thread reconnected meanwhile
+            return self._connect()
+        finally:
+            self._reconnect_lock.release()
+
+    def _mark_lost(self, client, error):
+        """Forget a client whose connection failed (only if it is still current)."""
+        if self.client is client and client is not None:
+            logger.warning(f"Docker connection to {self.base_url} lost: {error}")
+            self.client = None
+            self.last_error = str(error) or error.__class__.__name__
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def is_connected(self) -> bool:
+        """
+        True when the Docker daemon answers. A failed ping drops the cached
+        client (docker-py would otherwise keep reusing a dead SSH transport)
+        and a reconnect is attempted right away, then with backoff.
+        """
+        client = self.client
+        if client is not None:
+            try:
+                client.ping()
+                return True
+            except Exception as e:
+                self._mark_lost(client, e)
+        return self._try_reconnect()
+
+    def unavailable_error(self) -> DockerUnavailable:
+        """Player-facing error while the Docker host cannot be reached"""
+        return DockerUnavailable(
+            "The challenge server cannot be reached right now - "
+            "please try again in a minute."
+        )
     
     def create_container(
         self,
@@ -115,13 +229,14 @@ class DockerService:
             }
         """
         if not self.is_connected():
-            raise Exception("Docker is not connected")
+            raise self.unavailable_error()
 
+        client = self.client
         try:
             # Fail fast if the image is not present on the Docker host.
             # docker-py's containers.run() would otherwise pull it inside the
             # web request, blocking a worker for minutes and freezing the platform.
-            self.client.images.get(image)
+            client.images.get(image)
 
             # ==========================================
             # SECURITY: CAPABILITIES WHITELIST FILTER
@@ -180,7 +295,7 @@ class DockerService:
             # docker-py run() takes 'network' to connect to a specific network
             
             # Create container
-            container = self.client.containers.run(
+            container = client.containers.run(
                 image=image,
                 name=name,
                 command=command,
@@ -204,7 +319,7 @@ class DockerService:
             # containers.run() cannot set aliases directly, so re-attach.
             if network and network_aliases:
                 try:
-                    net = self.client.networks.get(network)
+                    net = client.networks.get(network)
                     net.disconnect(container)
                     net.connect(container, aliases=network_aliases)
                 except Exception as e:
@@ -228,6 +343,10 @@ class DockerService:
         except docker.errors.APIError as e:
             logger.error(f"Docker API error: {e}")
             raise Exception(f"Failed to create container: {e}")
+        except (requests.exceptions.ConnectionError, ConnectionError, EOFError, OSError) as e:
+            # The connection died mid-call (host rebooted, SSH dropped)
+            self._mark_lost(client, e)
+            raise self.unavailable_error()
         except Exception as e:
             logger.error(f"Unexpected error creating container: {e}")
             raise

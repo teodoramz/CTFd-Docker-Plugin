@@ -17,7 +17,7 @@ from .flag_service import FlagService
 from .port_manager import PortManager
 from ..utils.errors import (
     AlreadySolved, ChallengeUnavailable, ContainerLimitReached,
-    ProvisioningBusy, StartInProgress,
+    DockerUnavailable, ProvisioningBusy, StartInProgress,
 )
 from ..utils.limits import limit_message, parse_limit
 
@@ -175,6 +175,12 @@ class ContainerService:
         
         # 2. Check if already solved (prevent creating instance after solve)
         self.check_can_start(challenge, account_id)
+
+        # Fail fast (and clearly) while the Docker host is unreachable,
+        # before any instance/flag rows are created. This also triggers the
+        # lazy reconnect once the backoff allows it.
+        if not self.docker.is_connected():
+            raise self.docker.unavailable_error()
 
         with self._account_start_lock(account_id):
             # 3. Already has a live instance of this challenge -> reuse it
@@ -548,9 +554,9 @@ class ContainerService:
                     # Success: break loop
                     break
                     
-                except NonRetryableProvisionError:
-                    # Retrying cannot help (the container itself is broken) -
-                    # propagate straight to the outer handler.
+                except (NonRetryableProvisionError, DockerUnavailable):
+                    # Retrying cannot help (the container itself is broken, or
+                    # the Docker host is gone) - propagate to the outer handler.
                     raise
                 except Exception as e:
                     logger.warning(f"Attempt {attempt+1}/{max_retries} failed: {e}")
@@ -570,8 +576,9 @@ class ContainerService:
         except Exception as e:
             logger.error(f"Error provisioning container: {e}")
             
-            # Send notification
-            if self.notification_service:
+            # Send notification (an unreachable Docker host is reported by the
+            # rate-limited infrastructure alert instead, not once per click)
+            if self.notification_service and not isinstance(e, DockerUnavailable):
                  self.notification_service.notify_error("Container Provisioning", str(e))
 
             instance.status = 'error'
@@ -1088,8 +1095,10 @@ class ContainerService:
             self.notification_service.notify_infra(
                 'docker_down',
                 '🔴 Docker Unreachable',
-                'The Docker daemon is not responding - no new challenge instances can start.',
-                fields=[{'name': 'Socket', 'value': str(getattr(self.docker, 'base_url', 'unknown')), 'inline': True}]
+                'The Docker daemon is not responding - no new challenge instances can start. '
+                'The plugin keeps reconnecting on its own.',
+                fields=[{'name': 'Socket', 'value': str(getattr(self.docker, 'base_url', 'unknown')), 'inline': True},
+                        {'name': 'Last error', 'value': str(getattr(self.docker, 'last_error', '') or 'unknown')[:200], 'inline': False}]
             )
             return
 

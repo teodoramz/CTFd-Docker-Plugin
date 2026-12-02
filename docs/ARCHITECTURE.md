@@ -163,8 +163,9 @@ instance is closed immediately so the player can fetch a fresh one.
   - any flag of a different challenge → "Incorrect" (lookup is scoped to the
     submitted challenge)
   - invalidated flag (expired instance) → "This flag has expired"
-- On non-solved stops the temporary flag row is deleted, so a fresh instance
-  (or Restart) issues a new flag.
+- On non-solved stops the temporary flag is invalidated (kept, so a late
+  submission gets "This flag has expired" and a shared old flag is still
+  detected); a fresh instance (or Restart) always issues a new flag.
 
 ## Frontend integration
 

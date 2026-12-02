@@ -222,7 +222,7 @@ class ContainerService:
         expires_at = datetime.utcnow() + timedelta(minutes=challenge.get_timeout_minutes())
         
         # Generate flag
-        flag_plaintext = self.flag_service.generate_flag(challenge, account_id=account_id)
+        flag_plaintext = self.flag_service.generate_unique_flag(challenge, account_id=account_id)
         flag_encrypted = self.flag_service.encrypt_flag(flag_plaintext)
         flag_hash = self.flag_service.hash_flag(flag_plaintext)
         
@@ -849,18 +849,17 @@ class ContainerService:
             
             instance.stopped_at = datetime.utcnow()
             
-            # Handle flag based on reason (only for random flag mode)
+            # Random flags of an instance that stopped unsolved are
+            # invalidated, not deleted: a late submission then gets "This
+            # flag has expired" instead of "Incorrect", and an old flag
+            # passed to another account is still recognised as reuse. A new
+            # instance always gets a fresh flag (generate_unique_flag).
             if reason != 'solved':
-                # Get challenge to check flag mode
-                challenge = ContainerChallenge.query.get(instance.challenge_id)
-                if challenge and challenge.flag_mode == 'random':
-                    from ..models.flag import ContainerFlag
-                    flag = ContainerFlag.query.filter_by(instance_id=instance.id).first()
-                    if flag:
-                        # Delete flag instead of invalidating to prevent duplicate hash issues
-                        # when user recreates container
-                        db.session.delete(flag)
-                        logger.info(f"Deleted temporary flag for instance {instance.uuid}")
+                from ..models.flag import ContainerFlag
+                for flag in ContainerFlag.query.filter_by(instance_id=instance.id,
+                                                          flag_status='temporary').all():
+                    flag.invalidate()
+                    logger.info(f"Invalidated temporary flag for instance {instance.uuid}")
             
             db.session.commit()
             

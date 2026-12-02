@@ -146,4 +146,3 @@ Returns `500` with a diagnostic when the container dies right after start.
 | Endpoint | Description |
 |----------|-------------|
 | `GET /download-template` | CSV template with example rows |
-| `POST /api/import` | Excel upload variant (`.xlsx`/`.xls`, multipart `file`). The import **page** instead parses CSV client-side and creates challenges through CTFd's standard `POST /api/v1/challenges` |

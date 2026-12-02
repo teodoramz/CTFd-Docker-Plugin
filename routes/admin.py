@@ -1037,7 +1037,9 @@ def test_challenge(challenge_id):
         else:
             account_id = user.id
 
-        instance = container_service.create_instance(challenge_id, account_id, user.id)
+        # Admin dry runs are not counted against the per-account limit
+        instance = container_service.create_instance(challenge_id, account_id, user.id,
+                                                     enforce_limit=False)
 
         # Give the container a moment to boot, then grab the first log lines
         time.sleep(1)

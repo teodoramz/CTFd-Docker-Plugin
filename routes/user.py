@@ -13,6 +13,10 @@ from CTFd.utils import get_config
 from CTFd.models import db
 from ..models.instance import ContainerInstance
 from ..models.challenge import ContainerChallenge
+from ..utils.errors import ContainerError
+
+import logging
+logger = logging.getLogger(__name__)
 
 user_bp = Blueprint('containers_user', __name__, url_prefix='/api/v1/containers')
 
@@ -31,6 +35,18 @@ def set_services(c_service, f_service, a_service):
     container_service = c_service
     flag_service = f_service
     anticheat_service = a_service
+
+
+def error_response(e, action='process the request'):
+    """
+    Map an exception to a JSON error. ContainerError messages are meant for
+    players; anything else is logged and answered with a generic message so
+    Docker/SQL internals do not leak to the browser.
+    """
+    if isinstance(e, ContainerError):
+        return jsonify({'error': str(e)}), e.status_code
+    logger.error(f"Container route failed to {action}: {e}", exc_info=True)
+    return jsonify({'error': f'Could not {action} - please try again, or contact an admin if it keeps failing.'}), 500
 
 
 def get_account_id():
@@ -125,45 +141,6 @@ def request_container():
                 'max_renewals': challenge.get_max_renewals()
             })
         
-        # Check concurrent container limit (using configured value, default 3)
-        from ..models.config import ContainerConfig
-        max_containers = int(ContainerConfig.get('container_max_concurrent_count', 3))
-        
-        running_count = ContainerInstance.query.filter_by(
-            account_id=account_id
-        ).filter(
-            ContainerInstance.status.in_(['running', 'provisioning']),
-            ContainerInstance.expires_at > db.func.now()
-        ).count()
-        
-        if running_count >= max_containers:
-            # Tell the user exactly WHICH challenges hold their slots
-            active_instances = ContainerInstance.query.filter_by(
-                account_id=account_id
-            ).filter(
-                ContainerInstance.status.in_(['running', 'provisioning']),
-                ContainerInstance.expires_at > db.func.now()
-            ).order_by(ContainerInstance.created_at.desc()).all()
-
-            names = []
-            for inst in active_instances:
-                if inst.challenge and getattr(inst.challenge, 'name', None):
-                    names.append(inst.challenge.name)
-                else:
-                    names.append(f'Challenge #{inst.challenge_id}')
-
-            if max_containers == 1:
-                active_name = names[0] if names else 'active containers'
-                return jsonify({
-                    'error': f'You have one container running already. Stop "{active_name}" before starting another challenge.'
-                }), 403
-
-            listing = ', '.join(f'"{n}"' for n in names) if names else ''
-            return jsonify({
-                'error': f'You have reached the maximum number of concurrent containers ({max_containers}).'
-                         + (f' Active: {listing}. Stop one to start another.' if listing else '')
-            }), 403
-        
         # Create new instance
         instance = container_service.create_instance(
             challenge_id=challenge_id,
@@ -188,7 +165,7 @@ def request_container():
         })
         
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return error_response(e, 'start the container')
 
 
 @user_bp.route('/running', methods=['GET'])
@@ -429,12 +406,18 @@ def restart_container():
             ContainerInstance.status.in_(ACTIVE_INSTANCE_STATES)
         ).order_by(ContainerInstance.created_at.desc()).first()
 
-        if instance:
-            # Any reason != 'solved' deletes the temporary flag; restart
-            # generates a fresh flag with the new instance.
-            container_service.stop_instance(instance, user.id, reason='restart')
+        # Same refusals as a fresh request, before anything is stopped
+        container_service.check_can_start(challenge, account_id)
 
-        # Create fresh instance (raises if the challenge is already solved)
+        if instance:
+            # Any reason != 'solved' drops the temporary flag; restart
+            # generates a fresh flag with the new instance.
+            if not container_service.stop_instance(instance, user.id, reason='restart'):
+                return jsonify({'error': 'Could not stop the current instance - please try again'}), 500
+
+        # Create a fresh instance. create_instance() applies the same checks
+        # as /request, including the per-account concurrent limit: restarting
+        # a challenge with no live instance must not bypass it.
         instance = container_service.create_instance(
             challenge_id=challenge_id,
             account_id=account_id,
@@ -458,4 +441,4 @@ def restart_container():
         })
 
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return error_response(e, 'restart the container')

@@ -2,6 +2,9 @@
 Container Service - Business logic for container lifecycle
 """
 import logging
+import time
+import uuid as uuid_module
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from flask import request
 from CTFd.models import db
@@ -12,6 +15,11 @@ from ..models.audit import ContainerAuditLog
 from .docker_service import DockerService
 from .flag_service import FlagService
 from .port_manager import PortManager
+from ..utils.errors import (
+    AlreadySolved, ChallengeUnavailable, ContainerLimitReached,
+    ProvisioningBusy, StartInProgress,
+)
+from ..utils.limits import limit_message, parse_limit
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +66,92 @@ class ContainerService:
             if self._provisions_in_flight > 0:
                 self._provisions_in_flight -= 1
     
-    def create_instance(self, challenge_id: int, account_id: int, user_id: int) -> ContainerInstance:
+    def check_can_start(self, challenge, account_id: int):
+        """Raise when the account may not start an instance of this challenge."""
+        from CTFd.models import Solves
+        already_solved = Solves.query.filter_by(
+            challenge_id=challenge.id,
+            account_id=account_id
+        ).first()
+        if already_solved:
+            raise AlreadySolved("Challenge already solved - cannot create new instance")
+
+    def get_active_instance(self, challenge_id: int, account_id: int):
+        """The account's live (running/provisioning, not expired) instance of a challenge"""
+        return ContainerInstance.query.filter_by(
+            challenge_id=challenge_id,
+            account_id=account_id
+        ).filter(
+            ContainerInstance.status.in_(['running', 'provisioning']),
+            ContainerInstance.expires_at > datetime.utcnow()
+        ).order_by(ContainerInstance.created_at.desc()).first()
+
+    def check_concurrent_limit(self, account_id: int):
+        """Raise ContainerLimitReached when the account runs its maximum of instances"""
+        from ..models.config import ContainerConfig
+        max_containers = parse_limit(ContainerConfig.get('container_max_concurrent_count', 3))
+
+        active = ContainerInstance.query.filter_by(
+            account_id=account_id
+        ).filter(
+            ContainerInstance.status.in_(['running', 'provisioning']),
+            ContainerInstance.expires_at > datetime.utcnow()
+        ).order_by(ContainerInstance.created_at.desc()).all()
+
+        names = []
+        for inst in active:
+            if inst.challenge and getattr(inst.challenge, 'name', None):
+                names.append(inst.challenge.name)
+            else:
+                names.append(f'Challenge #{inst.challenge_id}')
+
+        message = limit_message(names, max_containers)
+        if message:
+            raise ContainerLimitReached(message)
+
+    @contextmanager
+    def _account_start_lock(self, account_id: int, ttl: int = 120, wait: float = 15.0):
+        """
+        Serialize instance starts per account (Redis SET NX), so two parallel
+        requests cannot both pass the concurrent-limit check. Without Redis the
+        lock is skipped (single-worker deployments).
+        """
+        redis = self.port_manager.get_redis_client() if self.port_manager else None
+        if redis is None:
+            yield
+            return
+
+        key = f"containers:start_lock:{account_id}"
+        token = uuid_module.uuid4().hex
+        deadline = time.time() + wait
+        while True:
+            try:
+                acquired = redis.set(key, token, nx=True, ex=ttl)
+            except Exception as e:
+                logger.warning(f"Start lock unavailable ({e}), continuing without it")
+                yield
+                return
+            if acquired:
+                break
+            if time.time() >= deadline:
+                raise StartInProgress(
+                    "Another container is being started for your account - "
+                    "please try again in a few seconds"
+                )
+            time.sleep(0.25)
+
+        try:
+            yield
+        finally:
+            try:
+                current = redis.get(key)
+                if current in (token, token.encode()):
+                    redis.delete(key)
+            except Exception:
+                pass
+
+    def create_instance(self, challenge_id: int, account_id: int, user_id: int,
+                        enforce_limit: bool = True) -> ContainerInstance:
         """
         Create new container instance
         
@@ -66,57 +159,57 @@ class ContainerService:
             challenge_id: Challenge ID
             account_id: Team ID (team mode) or User ID (user mode)
             user_id: Actual user ID creating container
+            enforce_limit: apply the per-account concurrent-instance limit
+                (every player path does; the admin dry run does not)
         
         Returns:
             ContainerInstance object
         
         Raises:
-            Exception if error occurs
+            ContainerError subclasses for expected refusals, Exception otherwise
         """
         # 1. Validate challenge exists
         challenge = ContainerChallenge.query.get(challenge_id)
         if not challenge:
-            raise Exception("Challenge not found")
+            raise ChallengeUnavailable("Challenge not found")
         
         # 2. Check if already solved (prevent creating instance after solve)
-        from CTFd.models import Solves
-        already_solved = Solves.query.filter_by(
-            challenge_id=challenge_id,
-            account_id=account_id
-        ).first()
-        
-        if already_solved:
-            raise Exception("Challenge already solved - cannot create new instance")
+        self.check_can_start(challenge, account_id)
 
-        # Global provisioning throttle (checked before creating any DB records)
-        if not self._acquire_provision_slot():
-            raise Exception(
-                "The platform is starting many containers right now - "
-                "please try again in a few seconds"
-            )
-        try:
-            return self._create_instance_inner(challenge_id, account_id, user_id, challenge)
-        finally:
-            self._release_provision_slot()
+        with self._account_start_lock(account_id):
+            # 3. Already has a live instance of this challenge -> reuse it
+            existing = self.get_active_instance(challenge_id, account_id)
+            if existing:
+                logger.info(f"Account {account_id} already has an active instance for challenge {challenge_id}")
+                return existing
+
+            # 4. Per-account concurrent limit, checked under the account lock
+            if enforce_limit:
+                self.check_concurrent_limit(account_id)
+
+            # Global provisioning throttle (checked before creating any DB records)
+            if not self._acquire_provision_slot():
+                raise ProvisioningBusy(
+                    "The platform is starting many containers right now - "
+                    "please try again in a few seconds"
+                )
+            try:
+                return self._create_instance_inner(challenge_id, account_id, user_id, challenge)
+            finally:
+                self._release_provision_slot()
 
     def _create_instance_inner(self, challenge_id: int, account_id: int, user_id: int, challenge) -> ContainerInstance:
         """Body of create_instance, executed while holding a provision slot"""
         
-        # 3. Check if already has running instance
-        existing = ContainerInstance.query.filter_by(
+        # Stop any expired instance still marked running
+        expired = ContainerInstance.query.filter_by(
             challenge_id=challenge_id,
             account_id=account_id,
             status='running'
-        ).first()
-        
-        if existing and not existing.is_expired():
-            logger.info(f"Account {account_id} already has running instance for challenge {challenge_id}")
-            return existing
-        
-        # 4. Stop any existing expired instances
-        if existing and existing.is_expired():
-            logger.info(f"Stopping expired instance {existing.uuid}")
-            self.stop_instance(existing, user_id, reason='expired')
+        ).filter(ContainerInstance.expires_at <= datetime.utcnow()).all()
+        for old in expired:
+            logger.info(f"Stopping expired instance {old.uuid}")
+            self.stop_instance(old, user_id, reason='expired')
         
         # 5. Create instance record (status=pending)
         # Set expiration based on global timeout setting

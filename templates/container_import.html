@@ -282,21 +282,33 @@
 				}
 			}
 
-			// Show results
+			// Show results (built with textContent: row names and server
+			// error messages must not be parsed as HTML)
 			progressDiv.style.display = 'none';
-			let html = `<div class="alert alert-success">
-			<strong>Success!</strong> Created ${created} of ${rows.length} challenge(s).
-		</div>`;
+			resultDiv.textContent = '';
+			const ok = document.createElement('div');
+			ok.className = errors.length === 0 ? 'alert alert-success' : 'alert alert-info';
+			const strong = document.createElement('strong');
+			strong.textContent = errors.length === 0 ? 'Success! ' : 'Done. ';
+			ok.appendChild(strong);
+			ok.appendChild(document.createTextNode(`Created ${created} of ${rows.length} challenge(s).`));
+			resultDiv.appendChild(ok);
 
 			if (errors.length > 0) {
-				html += '<div class="alert alert-warning"><strong>Errors:</strong><ul>';
+				const warn = document.createElement('div');
+				warn.className = 'alert alert-warning';
+				const title = document.createElement('strong');
+				title.textContent = 'Errors:';
+				warn.appendChild(title);
+				const list = document.createElement('ul');
 				errors.forEach(err => {
-					html += `<li>${err}</li>`;
+					const li = document.createElement('li');
+					li.textContent = err;
+					list.appendChild(li);
 				});
-				html += '</ul></div>';
+				warn.appendChild(list);
+				resultDiv.appendChild(warn);
 			}
-
-			resultDiv.innerHTML = html;
 
 			// Redirect after 3 seconds if all successful
 			if (errors.length === 0) {
@@ -307,9 +319,14 @@
 
 		} catch (error) {
 			progressDiv.style.display = 'none';
-			resultDiv.innerHTML = `<div class="alert alert-danger">
-			<strong>Error:</strong> ${error.message}
-		</div>`;
+			resultDiv.textContent = '';
+			const box = document.createElement('div');
+			box.className = 'alert alert-danger';
+			const label = document.createElement('strong');
+			label.textContent = 'Error: ';
+			box.appendChild(label);
+			box.appendChild(document.createTextNode(error.message));
+			resultDiv.appendChild(box);
 		} finally {
 			importBtn.disabled = false;
 			importBtn.innerHTML = '<i class="fas fa-upload"></i> Import Challenges';

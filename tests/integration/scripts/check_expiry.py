@@ -27,6 +27,7 @@ inst = [i for i in admin.get('/admin/containers/api/instances?status=running').j
         if i['challenge_id'] == cid]
 container = inst[0]['container_id']
 print('started, container', container[:12], 'expires in', round(expires - time.time()), 's', flush=True)
+print('CONTAINER', container, flush=True)
 while time.time() < expires + 150:
     info = p.get(f'/api/v1/containers/info/{cid}').json()
     if info.get('status') not in ('running', 'provisioning'):
@@ -36,4 +37,3 @@ while time.time() < expires + 150:
 else:
     print('still running 150s after expiry')
 admin.post('/admin/containers/api/config', {'default_timeout': str(previous)})
-print('CONTAINER', container)

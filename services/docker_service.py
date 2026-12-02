@@ -28,6 +28,9 @@ class DockerService:
     #: is abandoned. Without it, a firewalled host makes paramiko wait for
     #: the kernel's TCP connect timeout (minutes) inside a web request.
     PROBE_TIMEOUT = 5
+    #: Timeout of the health ping. Kept short so a host that silently drops
+    #: packets is noticed in seconds, not after the full API timeout.
+    PING_TIMEOUT = 5
 
     def __init__(self, base_url='unix://var/run/docker.sock', deployment_id=None):
         """
@@ -114,7 +117,7 @@ class DockerService:
             # docker-py handles ssh:// URLs itself (keys and host aliases come
             # from ~/.ssh), and unix:// / tcp:// directly.
             client = docker.DockerClient(base_url=self.base_url, timeout=self.API_TIMEOUT)
-            client.ping()
+            self._ping(client)
             self.client = client
             self.last_error = None
             self._backoff.succeeded()
@@ -161,6 +164,15 @@ class DockerService:
             except Exception:
                 pass
 
+    def _ping(self, client):
+        """GET /_ping with a short timeout (client.ping() would use API_TIMEOUT)."""
+        api = client.api
+        try:
+            response = api._get(api._url('/_ping'), timeout=self.PING_TIMEOUT)
+        except AttributeError:  # private API changed: fall back to the public one
+            return client.ping()
+        return api._result(response) == 'OK'
+
     def is_connected(self) -> bool:
         """
         True when the Docker daemon answers. A failed ping drops the cached
@@ -170,8 +182,9 @@ class DockerService:
         client = self.client
         if client is not None:
             try:
-                client.ping()
-                return True
+                if self._ping(client):
+                    return True
+                raise ConnectionError('unexpected /_ping answer')
             except Exception as e:
                 self._mark_lost(client, e)
         return self._try_reconnect()

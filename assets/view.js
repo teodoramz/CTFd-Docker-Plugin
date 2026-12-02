@@ -72,6 +72,15 @@ function attachExpiryTicker(challenge_id, timestampMs, expiryElement) {
     expiryTickerInterval = setInterval(tick, 1000);
 }
 
+// "Extend Time" -> "Extend +10m" once the server says how long a renewal is
+function setExtendLabel(minutes) {
+    const n = parseInt(minutes, 10);
+    const btn = document.getElementById("extend-chal");
+    if (!btn || !Number.isInteger(n) || n < 1) return;
+    const label = btn.querySelector('small') || btn;
+    label.textContent = ' Extend +' + n + 'm ';
+}
+
 function resetAlert() {
     let alert = document.getElementById("deployment-info");
     alert.innerHTML = '<div class="spinner-border text-primary" role="status"><span class="visually-hidden">Loading...</span></div>';
@@ -201,6 +210,7 @@ function view_container_info(challenge_id) {
 
                 // Display connection info based on type
                 renderConnectionInfo(data.connection, alert);
+                setExtendLabel(data.renew_minutes);
                 hideChallengeCreate();
                 toggleChallengeUpdate();
             } else {
@@ -273,6 +283,7 @@ function container_request(challenge_id) {
 
                 // Display connection info based on type
                 renderConnectionInfo(data.connection, alert);
+                setExtendLabel(data.renew_minutes);
                 hideChallengeCreate();
                 toggleChallengeUpdate();
             }
@@ -406,6 +417,7 @@ function container_restart(challenge_id) {
 
                 // Display connection info based on type
                 renderConnectionInfo(data.connection, alert);
+                setExtendLabel(data.renew_minutes);
                 hideChallengeCreate();
                 toggleChallengeUpdate();
             }

@@ -36,6 +36,7 @@ FIELDS = {
     'connection_host': ('Connection hostname', lambda x, f: v.validate_host(x, f, allow_empty=True)),
     'default_timeout': ('Default timeout', lambda x, f: str(v.validate_int(x, f, 1, 7 * 24 * 60))),
     'max_renewals': ('Max renewals', lambda x, f: str(v.validate_int(x, f, 0, 1000))),
+    'renew_extension_minutes': ('Renewal length', lambda x, f: str(v.validate_int(x, f, 1, 24 * 60))),
     'max_memory': ('Memory limit', lambda x, f: v.validate_memory(x)),
     'max_cpu': ('CPU limit', lambda x, f: v.validate_cpu(x)),
     'port_range_start': ('Port range start', lambda x, f: str(v.validate_port(x, f, 1024))),

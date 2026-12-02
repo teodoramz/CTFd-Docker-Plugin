@@ -191,7 +191,8 @@ def request_container():
                 'connection': serialize_connection(existing),
                 'expires_at': int(existing.expires_at.timestamp() * 1000),
                 'renewal_count': existing.renewal_count,
-                'max_renewals': challenge.get_max_renewals()
+                'max_renewals': challenge.get_max_renewals(),
+                'renew_minutes': challenge.get_renew_minutes()
             })
         
         # Create new instance
@@ -207,7 +208,8 @@ def request_container():
             'connection': serialize_connection(instance),
             'expires_at': int(instance.expires_at.timestamp() * 1000),
             'renewal_count': instance.renewal_count,
-            'max_renewals': challenge.get_max_renewals()
+            'max_renewals': challenge.get_max_renewals(),
+            'renew_minutes': challenge.get_renew_minutes()
         })
         
     except Exception as e:
@@ -288,7 +290,9 @@ def get_container_info(challenge_id):
             'instance_uuid': instance.uuid,
             'connection': serialize_connection(instance),
             'expires_at': int(instance.expires_at.timestamp() * 1000),
-            'renewal_count': instance.renewal_count
+            'renewal_count': instance.renewal_count,
+            'max_renewals': instance.challenge.get_max_renewals() if instance.challenge else None,
+            'renew_minutes': instance.challenge.get_renew_minutes() if instance.challenge else None
         })
         
     except Exception as e:
@@ -472,7 +476,8 @@ def restart_container():
             'connection': serialize_connection(instance),
             'expires_at': int(instance.expires_at.timestamp() * 1000),
             'renewal_count': instance.renewal_count,
-            'max_renewals': challenge.get_max_renewals()
+            'max_renewals': challenge.get_max_renewals(),
+            'renew_minutes': challenge.get_renew_minutes()
         })
 
     except Exception as e:

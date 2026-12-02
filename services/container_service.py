@@ -694,8 +694,8 @@ class ContainerService:
         if instance.renewal_count >= max_renewals:
             raise RenewalLimitReached(f"Maximum renewals ({max_renewals}) reached")
         
-        # Extend expiration by 5 minutes (fixed)
-        extend_minutes = 5
+        # Extend expiration by the configured amount (default 5 minutes)
+        extend_minutes = challenge.get_renew_minutes()
         instance.extend_expiration(extend_minutes)
         instance.last_accessed_at = datetime.utcnow()
         
@@ -707,7 +707,7 @@ class ContainerService:
             if redis_expiration_service:
                 redis_expiration_service.extend_expiration(
                     instance.uuid,
-                    extend_minutes * 60  # 5 minutes = 300 seconds
+                    extend_minutes * 60
                 )
         except Exception as e:
             logger.warning(f"Failed to extend Redis expiration: {e}")

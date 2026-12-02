@@ -205,6 +205,7 @@ def settings():
         'docker_hostname': ContainerConfig.get('connection_host', ''),
         'container_expiration': ContainerConfig.get('default_timeout', '60'),
         'max_renewals': ContainerConfig.get('max_renewals', '3'),
+        'renew_extension_minutes': ContainerConfig.get('renew_extension_minutes', '5'),
         'container_maxmemory': ContainerConfig.get('max_memory', '512m'),
         'container_maxcpu': ContainerConfig.get('max_cpu', '0.5'),
         'port_range_start': ContainerConfig.get('port_range_start', '30000'),

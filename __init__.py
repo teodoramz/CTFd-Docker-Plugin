@@ -742,6 +742,7 @@ def _initialize_default_config():
         'port_range_end': '31000',
         'default_timeout': '60',
         'max_renewals': '3',
+        'renew_extension_minutes': '5',
         'max_memory': '512m',
         'max_cpu': '0.5',
     }

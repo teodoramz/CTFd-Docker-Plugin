@@ -68,3 +68,10 @@ def test_timeout_zero_is_refused():
     with pytest.raises(ValueError, match='at least 1'):
         clean_settings({'default_timeout': '0'}, CURRENT)
     assert clean_settings({'default_timeout': '45'}, CURRENT) == {'default_timeout': '45'}
+
+
+def test_renewal_length_setting():
+    assert clean_settings({'renew_extension_minutes': '10'}, CURRENT) == {'renew_extension_minutes': '10'}
+    for bad in ('0', '1441', 'x'):
+        with pytest.raises(ValueError):
+            clean_settings({'renew_extension_minutes': bad}, CURRENT)

@@ -96,6 +96,15 @@ class ContainerChallenge(Challenges):
             minutes = 60
         return minutes if minutes >= 1 else 60
     
+    def get_renew_minutes(self):
+        """Minutes one renewal adds (global setting, 1-1440, default 5)"""
+        from ..models.config import ContainerConfig
+        try:
+            minutes = int(ContainerConfig.get('renew_extension_minutes', '5'))
+        except (TypeError, ValueError):
+            minutes = 5
+        return minutes if 1 <= minutes <= 1440 else 5
+
     def get_max_renewals(self):
         """Get max renewals from global config"""
         from ..models.config import ContainerConfig

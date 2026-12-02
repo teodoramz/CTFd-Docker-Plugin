@@ -120,33 +120,8 @@
 		return ['true', '1', 'yes'].includes(String(value).trim().toLowerCase());
 	}
 
-	// Parse flag pattern
-	function parseFlagPattern(pattern) {
-		if (!pattern) pattern = 'CTF{flag}';
-
-		const randomMatch = pattern.match(/<ran_(\d+)>/);
-		if (randomMatch) {
-			const length = parseInt(randomMatch[1]);
-			const parts = pattern.split(randomMatch[0]);
-			return {
-				mode: 'random',
-				prefix: parts[0] || 'CTF{',
-				suffix: parts[1] || '}',
-				length: length
-			};
-		}
-
-		return {
-			mode: 'static',
-			prefix: pattern,
-			suffix: '',
-			length: 0
-		};
-	}
-
 	// Create challenge via CTFd API
 	async function createChallenge(data) {
-		const flag = parseFlagPattern(data.flag_pattern);
 		const scoringType = (data.scoring_type || 'standard').toLowerCase();
 
 		// Build challenge data for container type
@@ -163,11 +138,9 @@
 			connection_type: data.connection_type || 'ssh',
 			connection_info: data.connection_info || '',
 
-			// Flag fields
-			flag_mode: flag.mode,
-			flag_prefix: flag.prefix,
-			flag_suffix: flag.suffix,
-			random_flag_length: flag.length
+			// Flag: "CTF{static}" or "CTF{prefix_<ran_16>}", parsed and
+			// validated by the server
+			flag_pattern: data.flag_pattern || ''
 		};
 
 		// Ports: "label:port:protocol, ..." in port_spec (quote the cell, it

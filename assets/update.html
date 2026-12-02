@@ -282,10 +282,12 @@
 <script>
 	// Build flag pattern from existing values
 	document.addEventListener('DOMContentLoaded', function () {
-		const mode = "{{ challenge.flag_mode|default('static') }}";
-		const prefix = "{{ challenge.flag_prefix|default('CTF{') }}";
-		const suffix = "{{ challenge.flag_suffix|default('}') }}";
-		const length = "{{ challenge.random_flag_length|default(10)}}";
+		// tojson: the flag may contain quotes, "&" or "<" (HTML escaping
+		// inside a JS string would turn them into entities and change the flag)
+		const mode = {{ (challenge.flag_mode or 'static')|tojson }};
+		const prefix = {{ (challenge.flag_prefix or '')|tojson }};
+		const suffix = {{ (challenge.flag_suffix or '')|tojson }};
+		const length = {{ (challenge.random_flag_length or 0)|int|tojson }};
 
 		let pattern = '';
 		if (mode === 'random' && length > 0) {
@@ -300,8 +302,8 @@
 
 <!-- Hidden fields (auto-filled by JavaScript) -->
 <input type="hidden" id="flag_mode" name="flag_mode" value="{{ challenge.flag_mode|default('static') }}" />
-<input type="hidden" id="flag_prefix" name="flag_prefix" value="{{ challenge.flag_prefix|default('CTF{') }}" />
-<input type="hidden" id="flag_suffix" name="flag_suffix" value="{{ challenge.flag_suffix|default('}') }}" />
+<input type="hidden" id="flag_prefix" name="flag_prefix" value="{{ challenge.flag_prefix or '' }}" />
+<input type="hidden" id="flag_suffix" name="flag_suffix" value="{{ challenge.flag_suffix or '' }}" />
 <input type="hidden" id="random_flag_length" name="random_flag_length"
 	value="{{ challenge.random_flag_length|default(0) }}" />
 

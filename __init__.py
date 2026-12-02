@@ -46,6 +46,7 @@ from .services import (
 # Import routes
 from .routes import user_bp, admin_bp
 from .utils.ports import PortSpecError, challenge_port_fields
+from .utils.flag_pattern import FlagPatternError, flag_fields
 from .routes.user import set_services as set_user_services
 from .routes.admin import set_services as set_admin_services
 
@@ -117,6 +118,17 @@ class ContainerChallengeType(BaseChallenge):
         port_input = {k: mapped_data.pop(k) for k in ('port_spec', 'internal_ports', 'internal_port')
                       if k in mapped_data}
         ssh_username = mapped_data.pop('ssh_username', None)
+
+        # Flag: "flag_pattern" or the four stored-form fields, checked up front
+        try:
+            flags = flag_fields(mapped_data, {'flag_mode': 'static', 'flag_prefix': 'CTF{',
+                                              'flag_suffix': '}', 'random_flag_length': 16})
+        except FlagPatternError as e:
+            raise ChallengeCreateException(f'Flag: {e}')
+        mapped_data.pop('flag_pattern', None)
+        if flags is None:
+            raise ChallengeCreateException('Flag: a flag pattern is required, e.g. CTF{<ran_16>}')
+        mapped_data.update(flags)
 
         # Convert numeric fields (forms send strings; empty means "use default")
         int_fields = ('container_initial', 'container_minimum', 'container_decay',
@@ -257,6 +269,19 @@ class ContainerChallengeType(BaseChallenge):
                       if k in data}
         if 'ssh_username' in data:
             challenge.ssh_username = _clean_ssh_username(data.pop('ssh_username'), ChallengeUpdateException)
+
+        # Flag settings: validated together, then applied
+        try:
+            flags = flag_fields(data, {'flag_mode': challenge.flag_mode,
+                                       'flag_prefix': challenge.flag_prefix,
+                                       'flag_suffix': challenge.flag_suffix,
+                                       'random_flag_length': challenge.random_flag_length})
+        except FlagPatternError as e:
+            raise ChallengeUpdateException(f'Flag: {e}')
+        for key in ('flag_pattern', 'flag_mode', 'flag_prefix', 'flag_suffix', 'random_flag_length'):
+            data.pop(key, None)
+        for key, value in (flags or {}).items():
+            setattr(challenge, key, value)
 
         if compose_yaml:
             # Multi-container mode: validate the compose definition up front

@@ -12,6 +12,7 @@ from ..models.challenge import ContainerChallenge
 from ..models.flag import ContainerFlagAttempt
 from ..models.audit import ContainerAuditLog
 from ..models.config import ContainerConfig
+from .user import serialize_connection
 from CTFd.utils.security.auth import generate_nonce
 
 logger = logging.getLogger(__name__)
@@ -488,6 +489,8 @@ def api_instances():
                 'account_id': instance.account_id,
                 'container_id': instance.container_id,
                 'port': instance.connection_port,
+                'ports': instance.connection_ports,
+                'endpoints': (instance.connection_info or {}).get('endpoints'),
                 'status': instance.status,
                 'created_at': instance.created_at.isoformat(),
                 'expires_at': instance.expires_at.isoformat(),
@@ -1058,11 +1061,8 @@ def test_challenge(challenge_id):
         return jsonify({
             'success': True,
             'instance_uuid': instance.uuid,
-            'connection': {
-                'host': instance.connection_host,
-                'port': instance.connection_port,
-                'ports': instance.connection_ports
-            },
+            # Same object players get, incl. the labelled endpoints
+            'connection': serialize_connection(instance),
             'expires_at': instance.expires_at.isoformat() if instance.expires_at else None,
             'flag': flag,
             'logs': logs
@@ -1073,7 +1073,7 @@ def test_challenge(challenge_id):
 
 
 # ============================================================================
-# Import Challenges from Excel
+# Import challenges (CSV, parsed in the browser - see container_import.html)
 # ============================================================================
 
 @admin_bp.route('/import', methods=['GET'])
@@ -1087,289 +1087,54 @@ def import_challenges_page():
                          docker_info=docker_info)
 
 
-@admin_bp.route('/api/import', methods=['POST'])
-@admins_only
-def import_challenges():
-    """Import challenges from Excel file (API endpoint)"""
-    # Get Docker status for error responses
-    connected, docker_info = _get_docker_status()
-    try:
-        import openpyxl
-        import re
-        from werkzeug.utils import secure_filename
-        from CTFd.models import Challenges, Flags
-        
-        if 'file' not in request.files:
-            return jsonify({'success': False, 'error': 'No file uploaded'}), 400
-        
-        file = request.files['file']
-        if file.filename == '':
-            return jsonify({'success': False, 'error': 'No file selected'}), 400
-        
-        if not file.filename.endswith(('.xlsx', '.xls')):
-            return jsonify({'success': False, 'error': 'File must be Excel (.xlsx or .xls)'}), 400
-        
-        # Read Excel
-        wb = openpyxl.load_workbook(file, data_only=True)
-        
-        # Try to find "Challenges" sheet or use first sheet
-        if 'Challenges' in wb.sheetnames:
-            ws = wb['Challenges']
-        else:
-            ws = wb.active
-        
-        # Parse header row
-        headers = []
-        for cell in ws[1]:
-            headers.append(cell.value.lower().strip() if cell.value else '')
-        
-        # Required columns
-        required = ['name', 'category', 'image']
-        for req in required:
-            if req not in headers:
-                return jsonify({'success': False, 'error': f'Missing required column: {req}'}), 400
-        
-        # Import challenges
-        created_count = 0
-        errors = []
-        
-        for row_idx, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
-            try:
-                # Map row to dict
-                row_data = {}
-                for idx, value in enumerate(row):
-                    if idx < len(headers) and headers[idx]:
-                        row_data[headers[idx]] = value
-                
-                # Skip empty rows
-                if not row_data.get('name'):
-                    continue
-                
-                # Parse flag pattern
-                flag_pattern = row_data.get('flag_pattern', 'CTF{flag}')
-                flag_mode = 'static'
-                flag_prefix = 'CTF{'
-                flag_suffix = '}'
-                random_flag_length = 0
-                
-                random_match = re.search(r'<ran_(\d+)>', flag_pattern)
-                if random_match:
-                    flag_mode = 'random'
-                    random_flag_length = int(random_match.group(1))
-                    parts = flag_pattern.split(random_match.group(0))
-                    flag_prefix = parts[0] if len(parts) > 0 else 'CTF{'
-                    flag_suffix = parts[1] if len(parts) > 1 else '}'
-                else:
-                    flag_prefix = flag_pattern
-                    flag_suffix = ''
-                
-                # Parse scoring
-                scoring_type = str(row_data.get('scoring_type', 'standard')).lower()
-                value = None
-                container_initial = None
-                container_decay = None
-                container_minimum = None
-                decay_function = 'logarithmic'
-                
-                if scoring_type == 'dynamic':
-                    container_initial = int(row_data.get('initial', 500))
-                    container_decay = int(row_data.get('decay', 20))
-                    container_minimum = int(row_data.get('minimum', 100))
-                    decay_function = str(row_data.get('decay_function', 'logarithmic')).lower()
-                    value = container_initial
-                else:
-                    value = int(row_data.get('value', 100))
-                    container_initial = None
-                    container_decay = None
-                    container_minimum = None
-                
-                # Parse security capabilities
-                raw_caps = str(row_data.get('capabilities') or '')
-                capabilities = ','.join(
-                    c.strip().upper() for c in re.split(r'[,;]', raw_caps) if c.strip()
-                )
-
-                def parse_bool(val, default=True):
-                    if val is None or str(val).strip() == '':
-                        return default
-                    return str(val).strip().lower() in ('true', '1', 'yes')
-
-                # Multi-container mode: validate compose, derive fallbacks
-                compose_yaml_val = str(row_data.get('compose_yaml') or '').strip()
-                image_val = str(row_data.get('image') or '').strip()
-                internal_port_val = row_data.get('internal_port')
-                if compose_yaml_val:
-                    from ..services.compose_parser import parse_compose, get_entry_service
-                    entry_svc = get_entry_service(parse_compose(compose_yaml_val))
-                    if not image_val:
-                        image_val = entry_svc['image']
-                    if not internal_port_val:
-                        internal_port_val = entry_svc['ports'][0]
-                if not image_val:
-                    raise Exception("'image' is required (or provide compose_yaml)")
-
-                # Create challenge
-                challenge = ContainerChallenge(
-                    name=str(row_data['name']),
-                    category=str(row_data['category']),
-                    description=str(row_data.get('description', '')),
-                    value=value,
-                    state=str(row_data.get('state', 'visible')),
-                    type='container',
-
-                    # Container fields
-                    image=image_val,
-                    compose_yaml=compose_yaml_val or None,
-                    internal_port=int(internal_port_val or 22),
-                    internal_ports=str(row_data.get('internal_ports') or ''),
-                    command=str(row_data.get('command', '')),
-                    container_connection_type=str(row_data.get('connection_type', 'ssh')),
-                    container_connection_info=str(row_data.get('connection_info', '')),
-
-                    # Security capabilities
-                    capabilities=capabilities,
-                    drop_all_caps=parse_bool(row_data.get('drop_all_caps'), default=True),
-                    no_new_privileges=parse_bool(row_data.get('no_new_privileges'), default=True),
-
-                    # Per-challenge resource overrides (empty = global defaults)
-                    memory_limit=str(row_data.get('memory_limit')).strip() if row_data.get('memory_limit') else None,
-                    cpu_limit=float(row_data.get('cpu_limit')) if row_data.get('cpu_limit') else None,
-
-                    # Flag fields
-                    flag_mode=flag_mode,
-                    flag_prefix=flag_prefix,
-                    flag_suffix=flag_suffix,
-                    random_flag_length=random_flag_length,
-                    
-                    # Scoring fields
-                    container_initial=container_initial,
-                    container_decay=container_decay,
-                    container_minimum=container_minimum,
-                    decay_function=decay_function
-                )
-                
-                db.session.add(challenge)
-                db.session.flush()  # Get ID
-                
-                # Create dummy flag
-                dummy_flag = Flags(
-                    challenge_id=challenge.id,
-                    type='static',
-                    content='[Container flag - auto-generated per instance]',
-                    data=''
-                )
-                db.session.add(dummy_flag)
-                
-                created_count += 1
-                
-            except Exception as e:
-                errors.append(f'Row {row_idx}: {str(e)}')
-                continue
-        
-        db.session.commit()
-        
-        # Return JSON response
-        return jsonify({
-            'success': True,
-            'created': created_count,
-            'errors': errors
-        })
-        
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
 @admin_bp.route('/download-template')
 @admins_only
 def download_template():
-    """Download CSV template for importing challenges"""
+    """Download CSV template for importing challenges (Admin -> Containers -> Import)"""
     try:
-        from flask import make_response
+        import csv
         import io
-        
-        # CSV headers
+        from flask import make_response
+
         headers = [
-            'name', 'category', 'description', 'image', 'internal_port', 'internal_ports',
+            'name', 'category', 'description', 'image', 'port_spec', 'ssh_username',
             'command', 'connection_type', 'connection_info',
             'capabilities', 'drop_all_caps', 'no_new_privileges',
             'memory_limit', 'cpu_limit',
             'flag_pattern', 'scoring_type', 'value',
             'initial', 'decay', 'minimum', 'decay_function', 'state'
         ]
-
-        # Example rows
+        base = {h: '' for h in headers}
+        base.update({'drop_all_caps': 'true', 'no_new_privileges': 'true', 'state': 'visible'})
         examples = [
-            {
-                'name': 'Web Challenge Example',
-                'category': 'Web',
-                'description': 'Find the flag',
-                'image': 'nginx:latest',
-                'internal_port': '80',
-                'internal_ports': '',
-                'command': '',
-                'connection_type': 'http',
-                'connection_info': 'Access via browser',
-                'capabilities': '',
-                'drop_all_caps': 'true',
-                'no_new_privileges': 'true',
-                'memory_limit': '',
-                'cpu_limit': '',
-                'flag_pattern': 'CTF{static_flag}',
-                'scoring_type': 'standard',
-                'value': '100',
-                'initial': '',
-                'decay': '',
-                'minimum': '',
-                'decay_function': '',
-                'state': 'visible'
-            },
-            {
-                'name': 'SSH Challenge Example',
-                'category': 'Pwn',
-                'description': 'SSH and find flag',
-                'image': 'ubuntu:20.04',
-                'internal_port': '22',
-                'internal_ports': '',
-                'command': '/usr/sbin/sshd -D',
-                'connection_type': 'ssh',
-                'connection_info': 'user:ctf pass:ctf',
-                'capabilities': 'CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE',
-                'drop_all_caps': 'true',
-                'no_new_privileges': 'true',
-                'memory_limit': '1g',
-                'cpu_limit': '1.0',
-                'flag_pattern': 'CTF{<ran_16>}',
-                'scoring_type': 'dynamic',
-                'value': '',
-                'initial': '500',
-                'decay': '20',
-                'minimum': '100',
-                'decay_function': 'logarithmic',
-                'state': 'visible'
-            }
+            dict(base, name='Web Challenge Example', category='Web', description='Find the flag',
+                 image='nginx:latest', port_spec='web:80:http', connection_type='http',
+                 connection_info='Access via browser', flag_pattern='CTF{static_flag}',
+                 scoring_type='standard', value='100'),
+            dict(base, name='SSH Challenge Example', category='Pwn', description='SSH and find flag',
+                 image='ubuntu:20.04', port_spec='ssh:22:ssh', ssh_username='ctf',
+                 command='/usr/sbin/sshd -D', connection_type='ssh', connection_info='password: ctf',
+                 capabilities='CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE',
+                 memory_limit='1g', cpu_limit='1.0', flag_pattern='CTF{<ran_16>}',
+                 scoring_type='dynamic', initial='500', decay='20', minimum='100',
+                 decay_function='logarithmic'),
+            dict(base, name='Web Terminal Example', category='Linux',
+                 description='Browser terminal, SSH and a web app in one instance',
+                 image='example/multi:latest', port_spec='terminal:7681:http, ssh:22:ssh, web:80:http',
+                 ssh_username='student', connection_type='http', connection_info='password: student',
+                 capabilities='CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE,NET_BIND_SERVICE',
+                 flag_pattern='CTF{<ran_16>}', scoring_type='standard', value='200'),
         ]
-        
-        # Build CSV
+
         output = io.StringIO()
-        output.write(','.join(headers) + '\n')
-        
-        for example in examples:
-            row = []
-            for header in headers:
-                value = example.get(header, '')
-                # Escape commas and quotes
-                if ',' in value or '"' in value:
-                    value = '"' + value.replace('"', '""') + '"'
-                row.append(value)
-            output.write(','.join(row) + '\n')
-        
-        # Create response
+        writer = csv.DictWriter(output, fieldnames=headers, lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(examples)
+
         response = make_response(output.getvalue())
         response.headers['Content-Type'] = 'text/csv'
         response.headers['Content-Disposition'] = 'attachment; filename=container_challenges_template.csv'
-        
         return response
-        
+
     except Exception as e:
         return jsonify({'error': str(e)}), 500

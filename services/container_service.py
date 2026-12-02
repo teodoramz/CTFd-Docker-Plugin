@@ -21,6 +21,7 @@ from ..utils.errors import (
 )
 from ..utils.limits import limit_message, parse_limit
 from ..utils.naming import container_base_name
+from ..utils.ports import endpoint_view, label_slug, ports_map_key
 
 logger = logging.getLogger(__name__)
 
@@ -297,52 +298,39 @@ class ContainerService:
             subdomain_base_domain = ContainerConfig.get('subdomain_base_domain', '')
             subdomain_network = ContainerConfig.get('subdomain_network', 'ctfd-challenges')
             
-            # Determine if this challenge should use subdomain routing
-            # Only for HTTP/web challenges
-            use_subdomain = (
-                subdomain_enabled and 
-                subdomain_base_domain and
-                challenge.container_connection_type in ('http', 'https', 'web')
-            )
+            # Labelled endpoints, in admin order
+            endpoints = challenge.get_endpoints()
+            ssh_username = challenge.get_ssh_username()
+
+            # Subdomain routing applies to http endpoints only; ssh/tcp/https
+            # endpoints keep a published host port (host:port) either way.
+            routed = []
+            if subdomain_enabled and subdomain_base_domain:
+                routed = [e for e in endpoints if e['protocol'] == 'http']
+            use_subdomain = bool(routed)
+            published = [e for e in endpoints if e not in routed]
             
             # Retry loop for race conditions (max 5 retries)
             max_retries = 5
             import time
             
             for attempt in range(max_retries):
+                allocated = []
                 try:
-                    # 1. Allocate ports
-                    host_port = None
-                    ports_map = None
-                    
-                    if challenge.internal_ports:
-                        try:
-                            int_ports = [int(p.strip()) for p in challenge.internal_ports.split(',') if p.strip()]
-                            if int_ports:
-                                allocated = self.port_manager.allocate_ports(len(int_ports))
-                                ports_map = dict(zip([str(p) for p in int_ports], allocated))
-                                # Use the first one as primary for fallback/compatibility
-                                host_port = allocated[0]
-                        except Exception as e:
-                            logger.error(f"Failed to parse/allocate internal_ports: {e}")
-                            raise
-                    
-                    if not ports_map:
-                        # Fallback to single port
-                        host_port = self.port_manager.allocate_port()
-                        ports_map = {str(challenge.internal_port): host_port}
+                    # 1. Allocate host ports for the published endpoints
+                    if published:
+                        allocated = self.port_manager.allocate_ports(len(published))
+                    ports_map = {ports_map_key(e): ext for e, ext in zip(published, allocated)}
+                    # First published port: legacy "port" field for older clients
+                    host_port = allocated[0] if allocated else None
 
-                    
-
-                    
                     # 2. Get connection host
                     connection_host = ContainerConfig.get('connection_host', 'localhost')
 
                     # 3. Determine Network
                     # HYBRID STRATEGY:
-                    # - Subdomain: Use shared 'ctfd-challenges' (ICC=True) so Traefik can route
-                    # - HostType: Use shared 'ctfd-isolated' (ICC=False) for strict isolation
-                    
+                    # - Subdomain: shared network (ICC on) so Traefik can route
+                    # - Port mode: shared 'ctfd-isolated' (ICC=False) for strict isolation
                     target_network = subdomain_network if use_subdomain else 'ctfd-isolated'
                     
                     if use_subdomain:
@@ -359,14 +347,18 @@ class ContainerService:
                             options={'com.docker.network.bridge.enable_icc': 'false'}
                         )
                     
-                    # 3. Generate subdomain if enabled
+                    # 3. Subdomains: the first http endpoint gets c-<hex>, the
+                    # others c-<hex>-<label> (one DNS level, as Cloudflare's
+                    # free certificates require)
                     subdomain = None
                     full_hostname = None
+                    routed_hosts = {}
                     if use_subdomain:
-                        # Generate random 16-char subdomain with prefix format for Cloudflare Free SSL
-                        # Format: c-{random}.domain.com (single level, compatible with free SSL)
                         subdomain = f"c-{uuid_module.uuid4().hex[:16]}"
-                        full_hostname = f"{subdomain}.{subdomain_base_domain}"
+                        for i, e in enumerate(routed):
+                            name = subdomain if i == 0 else f"{subdomain}-{label_slug(e['label'])}"
+                            routed_hosts[e['label']] = f"{name}.{subdomain_base_domain}"
+                        full_hostname = routed_hosts[routed[0]['label']]
                         logger.info(f"Generated subdomain: {full_hostname}")
                     
                     # 4. Create Docker container
@@ -389,43 +381,20 @@ class ContainerService:
                         'ctfd.expires_at': str(instance.expires_at.timestamp())
                     }
                     
-                    # Add Traefik labels if subdomain routing is enabled
+                    # Traefik router + service per routed (http) endpoint
                     if use_subdomain:
                         labels.update({
                             'traefik.enable': 'true',
                             'traefik.docker.network': subdomain_network,
                         })
-                        
-                        # Handle multiple ports
-                        target_ports = [challenge.internal_port]
-                        if challenge.internal_ports:
-                            # If explicit multiple ports defined
-                            try:
-                                pt_list = [int(p.strip()) for p in challenge.internal_ports.split(',') if p.strip()]
-                                if pt_list:
-                                    target_ports = pt_list
-                            except:
-                                pass
-                                
-                        for p in target_ports:
-                            # Router name must be unique per port
-                            # Format: ctfd-{uuid}-{port}
-                            port_suffix = f"-{p}" if str(p) != str(challenge.internal_port) else ""
-                            router_name = f"ctfd-{instance.uuid[:8]}{port_suffix}"
-                            
-                            # Subdomain: 
-                            # Main port = random-uuid
-                            # Other ports = random-uuid-port
-                            current_subdomain = subdomain if str(p) == str(challenge.internal_port) else f"{subdomain}-{p}"
-                            current_hostname = f"{current_subdomain}.{subdomain_base_domain}"
-                            
-                            current_service_name = f"{router_name}-service"
-
+                        for e in routed:
+                            router_name = f"ctfd-{instance.uuid[:8]}-{label_slug(e['label'])}"
+                            service_name = f"{router_name}-service"
                             labels.update({
-                                f'traefik.http.routers.{router_name}.rule': f'Host(`{current_hostname}`)',
+                                f'traefik.http.routers.{router_name}.rule': f"Host(`{routed_hosts[e['label']]}`)",
                                 f'traefik.http.routers.{router_name}.entrypoints': 'web',
-                                f'traefik.http.routers.{router_name}.service': current_service_name,
-                                f'traefik.http.services.{current_service_name}.loadbalancer.server.port': str(p),
+                                f'traefik.http.routers.{router_name}.service': service_name,
+                                f'traefik.http.services.{service_name}.loadbalancer.server.port': str(e['port']),
                             })
 
                     cap_list = []
@@ -438,8 +407,6 @@ class ContainerService:
 
                     result = self.docker.create_container(
                         image=challenge.image,
-                        internal_port=challenge.internal_port,
-                        host_port=host_port,
                         ports=ports_map,
                         command=command,
                         environment={'FLAG': flag},
@@ -449,7 +416,6 @@ class ContainerService:
                         name=container_name,
                         labels=labels,
                         network=target_network,
-                        use_traefik=use_subdomain,
                         
                         cap_add=cap_list if cap_list else None,
                         cap_drop=['ALL'] if getattr(challenge, 'drop_all_caps', True) else None,
@@ -465,61 +431,34 @@ class ContainerService:
                             f"Container failed to start: {detail}"
                         )
 
-                    # 5. Update instance
+                    # 5. Update instance: endpoints are built once, here, in
+                    # admin order (a list: JSON objects lose key order)
                     instance.container_id = result['container_id']
                     instance.connection_port = host_port
                     instance.connection_ports = ports_map
-                    
+                    endpoint_views = []
+                    for e in endpoints:
+                        if e in routed:
+                            endpoint_views.append(endpoint_view(
+                                e, connection_host, None, subdomain_host=routed_hosts[e['label']]))
+                        else:
+                            endpoint_views.append(endpoint_view(
+                                e, connection_host, ports_map[ports_map_key(e)], ssh_username))
+
+                    instance.connection_host = connection_host if published else full_hostname
+                    instance.connection_info = {
+                        'type': challenge.container_connection_type,
+                        'info': challenge.container_connection_info,
+                        'endpoints': endpoint_views,
+                    }
                     if use_subdomain:
-                        # For subdomain routing: store URLs
-                        urls = []
-                        
-                        # Primary port (first one) gets the base subdomain
-                        # Others get base-port
-                        primary_port = str(challenge.internal_port)
-                        
-                        # We need to reconstruct the map of internal_port -> subdomain
-                        # Actually we already have internal ports from challenge.internal_ports logic above,
-                        # but let's be robust.
-                        
-                        # If we have multiple ports, we generated multiple rules above.
-                        # We need to store them in connection_info so frontend can display them.
-                        
-                        # Re-calculate ports list for consistent ordering
-                        target_ports = [challenge.internal_port]
-                        if challenge.internal_ports:
-                             pt_list = [int(p.strip()) for p in challenge.internal_ports.split(',') if p.strip()]
-                             if pt_list:
-                                target_ports = pt_list
-
-                        for p in target_ports:
-                            p_str = str(p)
-                            # Logic must match label generation
-                            if p_str == str(challenge.internal_port):
-                                s_name = subdomain
-                            else:
-                                s_name = f"{subdomain}-{p}"
-                            
-                            f_hostname = f"{s_name}.{subdomain_base_domain}"
-                            urls.append({
-                                'port': p,
-                                'url': f"https://{f_hostname}"
-                            })
-
-                        instance.connection_host = full_hostname # Keep primary for backward compat
-                        instance.connection_info = {
+                        # Older clients read the routed URLs from here
+                        instance.connection_info.update({
                             'type': 'url_list',
-                            'urls': urls,
                             'subdomain': subdomain,
-                            'info': challenge.container_connection_info
-                        }
-                    else:
-                        # For port-based routing: store host:port
-                        instance.connection_host = connection_host
-                        instance.connection_info = {
-                            'type': challenge.container_connection_type,
-                            'info': challenge.container_connection_info
-                        }
+                            'urls': [{'port': e['port'], 'url': f"https://{routed_hosts[e['label']]}"}
+                                     for e in routed],
+                        })
                     
                     instance.status = 'running'
                     instance.started_at = datetime.utcnow()
@@ -600,10 +539,11 @@ class ContainerService:
         - FLAG env + {FLAG} substitution in every service
         """
         from ..models.config import ContainerConfig
-        from .compose_parser import parse_compose, get_entry_service
+        from ..utils.compose import compose_endpoints, get_entry_service, parse_compose
 
         services = parse_compose(challenge.compose_yaml)
         entry = get_entry_service(services)
+        endpoints = compose_endpoints(services, challenge.container_connection_type)
 
         network_name = f"ctfd-inst-{instance.uuid[:8]}"
         if not self.docker.create_network(
@@ -613,15 +553,15 @@ class ContainerService:
         ):
             raise Exception(f"Failed to create instance network {network_name}")
 
-        # Allocate host ports for every published container port.
-        # connection_ports keys are 'service:port' (two services may both use 80).
-        publish = [(svc['name'], port) for svc in services for port in svc['ports']]
-        allocated = self.port_manager.allocate_ports(len(publish))
+        # Allocate host ports for every endpoint (labelled or not), in the
+        # order of the compose file. connection_ports keys are 'service:port'
+        # (two services may both use 80).
+        allocated = self.port_manager.allocate_ports(len(endpoints))
         ports_map = {}
         per_service_ports = {}
-        for (svc_name, port), host_port in zip(publish, allocated):
-            ports_map[f"{svc_name}:{port}"] = host_port
-            per_service_ports.setdefault(svc_name, {})[str(port)] = host_port
+        for endpoint, host_port in zip(endpoints, allocated):
+            ports_map[ports_map_key(endpoint)] = host_port
+            per_service_ports.setdefault(endpoint['service'], {})[str(endpoint['port'])] = host_port
 
         safe_name = container_base_name(challenge.name)
 
@@ -685,12 +625,16 @@ class ContainerService:
         # Success: update instance
         instance.container_id = entry_container_id
         instance.container_ids = container_ids
-        instance.connection_host = ContainerConfig.get('connection_host', 'localhost')
+        connection_host = ContainerConfig.get('connection_host', 'localhost')
+        ssh_username = challenge.get_ssh_username()
+        instance.connection_host = connection_host
         instance.connection_port = ports_map[f"{entry['name']}:{entry['ports'][0]}"]
         instance.connection_ports = ports_map
         instance.connection_info = {
             'type': challenge.container_connection_type,
-            'info': challenge.container_connection_info
+            'info': challenge.container_connection_info,
+            'endpoints': [endpoint_view(e, connection_host, ports_map[ports_map_key(e)], ssh_username)
+                          for e in endpoints],
         }
         instance.status = 'running'
         instance.started_at = datetime.utcnow()

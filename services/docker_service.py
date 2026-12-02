@@ -211,7 +211,7 @@ class DockerService:
         labels: Dict[str, str] = None,
         name: str = None,
         network: str = None,  # Network to connect for Traefik routing
-        use_traefik: bool = False,  # If True, don't expose host port (Traefik handles routing)
+        use_traefik: bool = False,  # Legacy: with internal_port/host_port, don't publish
         cap_add=None, cap_drop=None, security_opt=None,
         network_aliases: list = None  # DNS aliases on the network (compose service names)
     ) -> Dict[str, Any]:
@@ -230,7 +230,7 @@ class DockerService:
             labels: Labels for the container
             name: Container name (optional)
             network: Docker network to connect (for Traefik routing)
-            use_traefik: If True, use Traefik for routing instead of host port
+            use_traefik: Legacy single-port mode only: do not publish host_port
             cap_add: List of capabilities to add (e.g., ['NET_ADMIN'])
             cap_drop: List of capabilities to drop (e.g., ['ALL'])
             security_opt: List of security options (e.g., ['no-new-privileges'])
@@ -275,19 +275,18 @@ class DockerService:
             if self.deployment_id:
                 container_labels['ctfd.deployment'] = self.deployment_id
             
-            # Port mapping - only if not using Traefik
+            # Published ports: {'80': 30001, '22': 30002} -> {'80/tcp': 30001, ...}.
+            # In subdomain mode the caller leaves the Traefik-routed (http)
+            # ports out of the map and still publishes ssh/tcp ones.
             ports_config = None
-            if not use_traefik:
-                if ports:
-                    # New multi-port mode: ports = {'80': 30001, '22': 30002}
-                    ports_config = {}
-                    for internal, external in ports.items():
-                        ports_config[f'{internal}/tcp'] = external
-                elif internal_port:
-                    # Legacy single port mode
-                    ports_config = {f'{internal_port}/tcp': host_port}
-                # else: internal-only container (compose helper service) - no published ports
-            
+            if ports:
+                ports_config = {f'{internal}/tcp': external for internal, external in ports.items()}
+            elif ports is None and internal_port and host_port and not use_traefik:
+                # Legacy single port mode
+                ports_config = {f'{internal_port}/tcp': host_port}
+            # else: internal-only container (compose helper service, or all
+            # endpoints routed by Traefik) - no published ports
+
             # Network configuration
             network_arg = network if network else 'bridge'
             # If network is provided, network_mode should be None (or handled by network arg)

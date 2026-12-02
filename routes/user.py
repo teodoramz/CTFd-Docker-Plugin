@@ -15,6 +15,7 @@ from ..models.instance import ContainerInstance
 from ..models.challenge import ContainerChallenge
 from ..utils.access import is_playable
 from ..utils.errors import ChallengeLocked, ChallengeUnavailable, ContainerError
+from ..utils.ports import connection_payload, endpoints_from_ports_map
 
 import logging
 logger = logging.getLogger(__name__)
@@ -48,6 +49,30 @@ def error_response(e, action='process the request'):
         return jsonify({'error': str(e)}), e.status_code
     logger.error(f"Container route failed to {action}: {e}", exc_info=True)
     return jsonify({'error': f'Could not {action} - please try again, or contact an admin if it keeps failing.'}), 500
+
+
+def serialize_connection(instance):
+    """
+    The 'connection' object every player route returns: legacy fields plus
+    'endpoints', the ordered list of {label, protocol, host, port,
+    url | command}. Instances started before labelled ports existed get
+    their endpoints derived from the challenge and the published ports.
+    """
+    info = instance.connection_info or {}
+    endpoints = info.get('endpoints')
+    challenge = instance.challenge
+    if endpoints is None and challenge is not None and info.get('type') != 'url_list':
+        ports = instance.connection_ports or (
+            {str(challenge.internal_port): instance.connection_port} if instance.connection_port else None)
+        try:
+            endpoints = endpoints_from_ports_map(challenge.get_endpoints(), ports,
+                                                 instance.connection_host,
+                                                 challenge.get_ssh_username())
+        except Exception as e:
+            logger.warning(f"Cannot derive endpoints for instance {instance.uuid}: {e}")
+            endpoints = None
+    return connection_payload(instance.connection_host, instance.connection_port,
+                              instance.connection_ports, info, endpoints)
 
 
 def load_playable_challenge(challenge_id, account_id):
@@ -163,13 +188,7 @@ def request_container():
             return jsonify({
                 'status': 'existing',
                 'instance_uuid': existing.uuid,
-                'connection': {
-                    'host': existing.connection_host,
-                    'port': existing.connection_port,
-                    'type': existing.connection_info.get('type') if existing.connection_info else 'ssh',
-                    'info': existing.connection_info.get('info') if existing.connection_info else '',
-                    'urls': existing.connection_info.get('urls') if existing.connection_info else None
-                },
+                'connection': serialize_connection(existing),
                 'expires_at': int(existing.expires_at.timestamp() * 1000),
                 'renewal_count': existing.renewal_count,
                 'max_renewals': challenge.get_max_renewals()
@@ -185,14 +204,7 @@ def request_container():
         return jsonify({
             'status': 'created',
             'instance_uuid': instance.uuid,
-            'connection': {
-                'host': instance.connection_host,
-                'port': instance.connection_port,
-                'ports': instance.connection_ports,
-                'type': instance.connection_info.get('type') if instance.connection_info else 'ssh',
-                'info': instance.connection_info.get('info') if instance.connection_info else '',
-                'urls': instance.connection_info.get('urls') if instance.connection_info else None
-            },
+            'connection': serialize_connection(instance),
             'expires_at': int(instance.expires_at.timestamp() * 1000),
             'renewal_count': instance.renewal_count,
             'max_renewals': challenge.get_max_renewals()
@@ -274,14 +286,7 @@ def get_container_info(challenge_id):
         return jsonify({
             'status': instance.status,
             'instance_uuid': instance.uuid,
-            'connection': {
-                'host': instance.connection_host,
-                'port': instance.connection_port,
-                'ports': instance.connection_ports,
-                'type': instance.connection_info.get('type') if instance.connection_info else 'ssh',
-                'info': instance.connection_info.get('info') if instance.connection_info else '',
-                'urls': instance.connection_info.get('urls') if instance.connection_info else None
-            },
+            'connection': serialize_connection(instance),
             'expires_at': int(instance.expires_at.timestamp() * 1000),
             'renewal_count': instance.renewal_count
         })
@@ -464,14 +469,7 @@ def restart_container():
         return jsonify({
             'status': 'restarted',
             'instance_uuid': instance.uuid,
-            'connection': {
-                'host': instance.connection_host,
-                'port': instance.connection_port,
-                'ports': instance.connection_ports,
-                'type': instance.connection_info.get('type') if instance.connection_info else 'ssh',
-                'info': instance.connection_info.get('info') if instance.connection_info else '',
-                'urls': instance.connection_info.get('urls') if instance.connection_info else None
-            },
+            'connection': serialize_connection(instance),
             'expires_at': int(instance.expires_at.timestamp() * 1000),
             'renewal_count': instance.renewal_count,
             'max_renewals': challenge.get_max_renewals()

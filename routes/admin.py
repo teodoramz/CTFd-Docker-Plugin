@@ -13,6 +13,7 @@ from ..models.flag import ContainerFlagAttempt
 from ..models.audit import ContainerAuditLog
 from ..models.config import ContainerConfig
 from .user import serialize_connection
+from ..utils.errors import DockerUnavailable
 from CTFd.utils.security.auth import generate_nonce
 
 logger = logging.getLogger(__name__)
@@ -827,14 +828,9 @@ def list_images():
         if not docker_service:
             return jsonify({'error': 'Docker service not available'}), 500
         
-        images = docker_service.list_images()
-        # Extract image names/tags
-        image_list = []
-        for img in images:
-            if img.tags:
-                image_list.extend(img.tags)
-        
-        return jsonify({'images': image_list})
+        return jsonify({'images': docker_service.list_images()})
+    except DockerUnavailable as e:
+        return jsonify({'error': str(e)}), 503
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 

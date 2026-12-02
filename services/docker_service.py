@@ -17,6 +17,39 @@ from ..utils.errors import DockerUnavailable
 
 logger = logging.getLogger(__name__)
 
+#: Over SSH every pooled HTTP connection of docker-py is one SSH session
+#: running "docker system dial-stdio", and sshd refuses more than
+#: MaxSessions (default 10) per connection with
+#: "ChannelException(2, 'Connect failed')". docker-py keeps a separate
+#: connection pool per request URL (up to 25 pools), so idle sessions pile
+#: up past that limit after a few different calls. The SSH client therefore
+#: gets one shared, bounded pool; extra calls wait for a free session.
+SSH_MAX_SESSIONS = 6
+#: How long a call may wait for a free SSH session before failing.
+SSH_POOL_WAIT = 60
+
+
+def _share_ssh_pool(client):
+    """Route every request of an ssh:// client through one bounded pool."""
+    try:
+        api = client.api
+        adapter = api.get_adapter(api.base_url)
+        original = adapter.get_connection
+    except Exception as e:  # docker-py internals changed: keep its default
+        logger.warning(f"Cannot limit Docker SSH sessions: {e}")
+        return
+
+    def get_connection(url, proxies=None):
+        pool = original(api.base_url, proxies)
+        if not getattr(pool, '_ctfd_shared', False):
+            pool.block = True
+            get_conn = pool._get_conn
+            pool._get_conn = lambda timeout=None: get_conn(SSH_POOL_WAIT if timeout is None else timeout)
+            pool._ctfd_shared = True
+        return pool
+
+    adapter.get_connection = get_connection
+
 
 class DockerService:
     """
@@ -117,7 +150,12 @@ class DockerService:
                 logger.info(f"Attempting SSH connection to Docker: {self.base_url}")
             # docker-py handles ssh:// URLs itself (keys and host aliases come
             # from ~/.ssh), and unix:// / tcp:// directly.
-            client = docker.DockerClient(base_url=self.base_url, timeout=self.API_TIMEOUT)
+            if self.base_url.startswith('ssh://'):
+                client = docker.DockerClient(base_url=self.base_url, timeout=self.API_TIMEOUT,
+                                             max_pool_size=SSH_MAX_SESSIONS)
+                _share_ssh_pool(client)
+            else:
+                client = docker.DockerClient(base_url=self.base_url, timeout=self.API_TIMEOUT)
             self._ping(client)
             self.client = client
             self.last_error = None
@@ -190,6 +228,14 @@ class DockerService:
                 self._mark_lost(client, e)
         return self._try_reconnect()
 
+    def _connected_client(self):
+        """
+        The live client, or None when Docker cannot be reached. Methods keep
+        the returned object instead of reading self.client again, because a
+        concurrent failure may reset self.client to None at any moment.
+        """
+        return self.client if self.is_connected() else None
+
     def unavailable_error(self) -> DockerUnavailable:
         """Player-facing error while the Docker host cannot be reached"""
         return DockerUnavailable(
@@ -242,10 +288,10 @@ class DockerService:
                 'port': int
             }
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             raise self.unavailable_error()
 
-        client = self.client
         try:
             # Fail fast if the image is not present on the Docker host.
             # docker-py's containers.run() would otherwise pull it inside the
@@ -359,12 +405,13 @@ class DockerService:
         Returns:
             True if successful, False otherwise
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             logger.warning("Docker not connected, cannot stop container")
             return False
 
         try:
-            container = self.client.containers.get(container_id)
+            container = client.containers.get(container_id)
         except docker.errors.NotFound:
             logger.info(f"Container {container_id[:12]} not found (already removed)")
             return True
@@ -416,7 +463,8 @@ class DockerService:
             (ok: bool, detail: str) - detail contains the last log lines when
             the container died and they could still be read
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return True, 'docker unreachable - verification skipped'
 
         import time
@@ -424,7 +472,7 @@ class DockerService:
 
         while True:
             try:
-                container = self.client.containers.get(container_id)
+                container = client.containers.get(container_id)
             except docker.errors.NotFound:
                 # auto_remove already deleted it - it exited right after start
                 return False, 'container exited immediately and was auto-removed (check image entrypoint/command)'
@@ -457,7 +505,8 @@ class DockerService:
         Returns:
             (ok: bool, detail: str)
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return True, 'docker unreachable - verification skipped'
 
         import time
@@ -466,7 +515,7 @@ class DockerService:
         while True:
             for cid in container_ids:
                 try:
-                    container = self.client.containers.get(cid)
+                    container = client.containers.get(cid)
                 except docker.errors.NotFound:
                     return False, f'container {cid[:12]} exited immediately and was auto-removed'
                 except Exception as e:
@@ -491,10 +540,11 @@ class DockerService:
 
     def list_managed_networks(self):
         """List per-instance networks created by this plugin (label-filtered)"""
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return []
         try:
-            networks = self.client.networks.list(filters={'label': 'ctfd.managed=true'})
+            networks = client.networks.list(filters={'label': 'ctfd.managed=true'})
             if not self.deployment_id:
                 return [n for n in networks if n.attrs.get('Labels', {}).get('ctfd.instance_uuid')]
             return [
@@ -514,11 +564,12 @@ class DockerService:
             True if it exists, False if it is gone,
             None if Docker is unreachable (unknown - do not act on it)
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return None
 
         try:
-            self.client.containers.get(container_id)
+            client.containers.get(container_id)
             return True
         except docker.errors.NotFound:
             return False
@@ -533,11 +584,12 @@ class DockerService:
         Returns:
             Status string ('running', 'exited', etc.) or None if not found
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return None
         
         try:
-            container = self.client.containers.get(container_id)
+            container = client.containers.get(container_id)
             return container.status
         except docker.errors.NotFound:
             return None
@@ -557,11 +609,12 @@ class DockerService:
         Returns:
             List of container objects
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return []
 
         try:
-            containers = self.client.containers.list(
+            containers = client.containers.list(
                 all=True,
                 filters={'label': 'ctfd.managed=true'}
             )
@@ -580,20 +633,27 @@ class DockerService:
     
     def list_images(self):
         """
-        List all available Docker images
-        
-        Returns:
-            List of image objects
+        Tags of the images on the Docker host, sorted.
+
+        One API call: docker-py's images.list() inspects every image
+        separately, which is slow over SSH and fails when another workload
+        removes an image in between.
         """
-        if not self.is_connected():
-            raise Exception("Docker is not connected")
-        
+        client = self._connected_client()
+        if client is None:
+            raise self.unavailable_error()
+
         try:
-            images = self.client.images.list()
-            return images
+            summaries = client.api.images()
         except Exception as e:
             logger.error(f"Failed to list images: {e}")
             raise Exception(f"Failed to list Docker images: {e}")
+        tags = set()
+        for summary in summaries or []:
+            for tag in summary.get('RepoTags') or []:
+                if tag and tag != '<none>:<none>':
+                    tags.add(tag)
+        return sorted(tags)
 
     def pull_image_async(self, image: str) -> dict:
         """
@@ -610,7 +670,8 @@ class DockerService:
             The status entry for this image:
             {'status': 'pulling'|'done'|'error', 'detail': str, 'started_at': str}
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             raise Exception("Docker is not connected")
 
         with self._pull_lock:
@@ -631,9 +692,9 @@ class DockerService:
                 # If the image reference has no tag (no ':' after the last '/'),
                 # pull 'latest' explicitly - otherwise docker pulls ALL tags.
                 if ':' in image.rsplit('/', 1)[-1]:
-                    pulled = self.client.images.pull(image)
+                    pulled = client.images.pull(image)
                 else:
-                    pulled = self.client.images.pull(image, tag='latest')
+                    pulled = client.images.pull(image, tag='latest')
                 with self._pull_lock:
                     self._pull_status[image] = {
                         'status': 'done',
@@ -678,11 +739,12 @@ class DockerService:
         Returns:
             Logs as string or None
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return None
         
         try:
-            container = self.client.containers.get(container_id)
+            container = client.containers.get(container_id)
             logs = container.logs(tail=tail).decode('utf-8', errors='ignore')
             return logs
         except Exception as e:
@@ -696,7 +758,8 @@ class DockerService:
         Args:
             instance_uuids: List of valid instance UUIDs from database
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return
         
         try:
@@ -728,13 +791,14 @@ class DockerService:
         Returns:
             True if created or already exists, False on error
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return False
 
         try:
             # Check if exists
             try:
-                self.client.networks.get(name)
+                client.networks.get(name)
                 return True
             except docker.errors.NotFound:
                 pass
@@ -745,7 +809,7 @@ class DockerService:
             if labels:
                 network_labels.update(labels)
 
-            self.client.networks.create(
+            client.networks.create(
                 name=name,
                 driver=driver,
                 internal=internal,
@@ -769,11 +833,12 @@ class DockerService:
         Returns:
             True if removed or not found, False on error
         """
-        if not self.is_connected():
+        client = self._connected_client()
+        if client is None:
             return False
             
         try:
-            network = self.client.networks.get(name)
+            network = client.networks.get(name)
             network.remove()
             logger.info(f"Removed network {name}")
             return True

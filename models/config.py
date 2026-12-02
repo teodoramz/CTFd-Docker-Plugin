@@ -31,6 +31,14 @@ class ContainerConfig(db.Model):
         db.session.commit()
     
     @staticmethod
+    def delete(key):
+        """Remove a config value (no-op when absent)"""
+        config = ContainerConfig.query.filter_by(key=key).first()
+        if config:
+            db.session.delete(config)
+            db.session.commit()
+
+    @staticmethod
     def get_all():
         """Get all config as dict"""
         configs = ContainerConfig.query.all()

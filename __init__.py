@@ -4,6 +4,7 @@ Container Challenge Plugin
 Spawn Docker containers cho challenges với anti-cheat system
 """
 import math
+import os
 import logging
 from flask import Flask
 from CTFd.plugins import register_plugin_assets_directory, register_plugin_script
@@ -455,6 +456,50 @@ redis_expiration_service = None
 notification_service = None
 
 
+def _restore_ssh_files():
+    """
+    Recreate the files docker-py needs for SSH mode from the stored settings.
+
+    The private key itself is only kept on disk (~/.ssh of the CTFd user,
+    which should be a volume). Keys stored in the database by older versions
+    are moved to disk once and removed from the database, so they no longer
+    end up in CTFd exports.
+    """
+    from .utils import ssh_files
+    from .utils.settings import ssh_settings
+    from .utils.validation import validate_private_key
+
+    try:
+        cfg = ContainerConfig.get_all()
+        hostname = (cfg.get('ssh_hostname') or '').strip()
+        legacy_key = (cfg.get('ssh_key_content') or '').strip()
+
+        if legacy_key and hostname:
+            path = ssh_files.key_path(ssh_files.host_alias(hostname))
+            if not os.path.exists(path):
+                ssh_files.write_key(path, validate_private_key(legacy_key))
+            ContainerConfig.delete('ssh_key_content')
+            logger.warning(f"Moved the Docker SSH key from the database to {path}")
+
+        if cfg.get('docker_type') != 'ssh' or not hostname:
+            return
+
+        host, port, user, known_hosts = ssh_settings(cfg)
+        alias, path = ssh_files.install(host, port, user, known_hosts)
+        expected = f'ssh://{alias}'
+        if cfg.get('docker_socket') != expected:
+            ContainerConfig.set('docker_socket', expected)
+        logger.info(f"SSH config for Docker host {host}:{port} written (key {path})")
+    except FileNotFoundError as e:
+        logger.error(
+            f"Docker SSH key missing at {e}. Mount a persistent volume on the CTFd "
+            f"user's ~/.ssh (/home/ctfd/.ssh) or paste the key again in "
+            f"Admin > Containers > Settings."
+        )
+    except Exception as e:
+        logger.error(f"Could not prepare SSH files for the Docker host: {e}")
+
+
 def load(app: Flask):
     """
     Plugin entry point
@@ -474,6 +519,9 @@ def load(app: Flask):
 
     # Initialize default config
     _initialize_default_config()
+
+    # Rewrite ~/.ssh/config + known_hosts for SSH mode (fresh container)
+    _restore_ssh_files()
     
     # Initialize services
     try:

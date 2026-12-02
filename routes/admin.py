@@ -1,6 +1,9 @@
 """
 Admin Routes - Container management for admins
 """
+import logging
+import os
+
 from flask import Blueprint, request, jsonify, render_template, session
 from CTFd.utils.decorators import admins_only
 from CTFd.models import db
@@ -10,6 +13,8 @@ from ..models.flag import ContainerFlagAttempt
 from ..models.audit import ContainerAuditLog
 from ..models.config import ContainerConfig
 from CTFd.utils.security.auth import generate_nonce
+
+logger = logging.getLogger(__name__)
 
 admin_bp = Blueprint('containers_admin', __name__, url_prefix='/admin/containers')
 
@@ -193,7 +198,7 @@ def settings():
         'ssh_hostname': ContainerConfig.get('ssh_hostname', ''),
         'ssh_port': ContainerConfig.get('ssh_port', '22'),
         'ssh_user': ContainerConfig.get('ssh_user', 'root'),
-        'ssh_key_content': ContainerConfig.get('ssh_key_content', ''),
+        'ssh_key': ssh_key_status(),
         'ssh_known_hosts': ContainerConfig.get('ssh_known_hosts', ''),
         'docker_base_url': ContainerConfig.get('docker_socket', ''),
         'docker_hostname': ContainerConfig.get('connection_host', ''),
@@ -677,13 +682,54 @@ def list_cheats():
         return jsonify({'error': str(e)}), 500
 
 
+#: Settings never returned by the config API (key material)
+SECRET_SETTINGS = frozenset({'flag_encryption_key', 'ssh_key_content'})
+
+
+def _load_private_key(text):
+    """Parse a private key with paramiko (raises ValueError when unreadable)."""
+    import io
+    import paramiko
+    errors = []
+    for cls in (paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.RSAKey):
+        try:
+            return cls.from_private_key(io.StringIO(text))
+        except Exception as e:  # wrong type or unreadable
+            errors.append(str(e))
+    raise ValueError('SSH private key could not be read (supported: ed25519, ECDSA, RSA)')
+
+
+def _key_fingerprint(key):
+    import base64
+    import hashlib
+    digest = hashlib.sha256(key.asbytes()).digest()
+    return 'SHA256:' + base64.b64encode(digest).decode().rstrip('=')
+
+
+def ssh_key_status():
+    """What the settings page shows instead of the key itself"""
+    from ..utils import ssh_files
+    hostname = ContainerConfig.get('ssh_hostname', '')
+    if not hostname:
+        return {'installed': False, 'path': None, 'fingerprint': None}
+    path = ssh_files.key_path(ssh_files.host_alias(hostname))
+    status = {'installed': os.path.exists(path), 'path': path, 'fingerprint': None}
+    if status['installed']:
+        try:
+            with open(path) as f:
+                status['fingerprint'] = _key_fingerprint(_load_private_key(f.read()))
+        except Exception as e:
+            status['fingerprint'] = f'unreadable ({e})'
+    return status
+
+
 @admin_bp.route('/api/config', methods=['GET'], endpoint='api_config')
 @admins_only
 def get_config():
-    """Get plugin configuration"""
+    """Get plugin configuration (key material is never returned)"""
     try:
-        config = ContainerConfig.get_all()
-        return jsonify({'config': config})
+        config = {k: v for k, v in ContainerConfig.get_all().items() if k not in SECRET_SETTINGS}
+        return jsonify({'config': config, 'ssh_key': ssh_key_status()})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -692,125 +738,58 @@ def get_config():
 @admins_only
 def update_config():
     """
-    Update plugin configuration and create SSH config if needed
+    Update plugin configuration (partial updates allowed).
+
+    Everything is validated before anything is saved. For SSH mode the
+    private key is written to ~/.ssh of the CTFd user only - never to the
+    database, so it stays out of CTFd exports - together with the generated
+    ssh config and known_hosts that docker-py reads.
     """
+    from ..utils import ssh_files
+    from ..utils.settings import SSH_KEYS, clean_settings, ssh_settings
+    from ..utils.validation import validate_private_key
+
+    data = request.get_json(silent=True)
+    current = ContainerConfig.get_all()
     try:
-        import os
-        data = request.get_json()
-        
-        # Update all config
-        for key, value in data.items():
-            ContainerConfig.set(key, str(value))
-        
-        # Handle Docker connection based on type
-        docker_type = data.get('docker_type', 'local')
-        
-        if docker_type == 'ssh':
-            # Create SSH config files
-            ssh_dir = os.path.expanduser('~/.ssh')
-            os.makedirs(ssh_dir, exist_ok=True)
-            
-            ssh_hostname = data.get('ssh_hostname', '')
-            # Sanitize hostname to prevent path traversal
-            import re
-            safe_hostname = re.sub(r'[^a-zA-Z0-9.-]', '_', ssh_hostname)
-            
-            ssh_port = data.get('ssh_port', '22')
-            ssh_user = data.get('ssh_user', 'root')
-            ssh_key_content = data.get('ssh_key_content', '')
-            ssh_known_hosts = data.get('ssh_known_hosts', '')
-            
-            if not ssh_hostname:
-                return jsonify({'error': 'SSH hostname is required'}), 400
-            
-            # Create unique host alias
-            host_alias = f"ctfd-docker-{safe_hostname}"
-            
-            # Write SSH private key
-            key_path = os.path.join(ssh_dir, f'{host_alias}_key')
-            if ssh_key_content:
-                with open(key_path, 'w') as f:
-                    f.write(ssh_key_content)
-                os.chmod(key_path, 0o600)
-            
-            # Write/update known_hosts
-            known_hosts_path = os.path.join(ssh_dir, 'known_hosts')
-            if ssh_known_hosts:
-                # Read existing known_hosts
-                existing_hosts = []
-                if os.path.exists(known_hosts_path):
-                    with open(known_hosts_path, 'r') as f:
-                        existing_hosts = f.readlines()
-                
-                # Remove old entries for this host
-                existing_hosts = [line for line in existing_hosts if ssh_hostname not in line]
-                
-                # Add new entry
-                existing_hosts.append(ssh_known_hosts.strip() + '\n')
-                
-                # Write back
-                with open(known_hosts_path, 'w') as f:
-                    f.writelines(existing_hosts)
-                os.chmod(known_hosts_path, 0o644)
-            
-            # Create/update SSH config
-            config_path = os.path.join(ssh_dir, 'config')
-            
-            # Read existing config
-            existing_config = []
-            if os.path.exists(config_path):
-                with open(config_path, 'r') as f:
-                    existing_config = f.readlines()
-            
-            # Remove old config for this host alias
-            new_config = []
-            skip_until_next_host = False
-            for line in existing_config:
-                if line.strip().startswith('Host ') and host_alias in line:
-                    skip_until_next_host = True
-                elif line.strip().startswith('Host ') and host_alias not in line:
-                    skip_until_next_host = False
-                
-                if not skip_until_next_host:
-                    new_config.append(line)
-            
-            # Add new config
-            new_config.append('\n')
-            new_config.append('# CTFd Docker Plugin - Auto-generated\n')
-            new_config.append(f'Host {host_alias}\n')
-            new_config.append(f'    HostName {ssh_hostname}\n')
-            new_config.append(f'    User {ssh_user}\n')
-            new_config.append(f'    Port {ssh_port}\n')
-            if ssh_key_content:
-                new_config.append(f'    IdentityFile {key_path}\n')
-            new_config.append(f'    StrictHostKeyChecking yes\n')
-            new_config.append(f'    UserKnownHostsFile {known_hosts_path}\n')
-            
-            # Write config
-            with open(config_path, 'w') as f:
-                f.writelines(new_config)
-            os.chmod(config_path, 0o644)
-            
-            # Update docker socket URL to use SSH alias
-            docker_socket = f'ssh://{host_alias}'
-            ContainerConfig.set('docker_socket', docker_socket)
-            
-            # Reconnect Docker
-            docker_service.reconnect(docker_socket)
-        else:
-            # Local docker
-            docker_socket = 'unix://var/run/docker.sock'
-            ContainerConfig.set('docker_socket', docker_socket)
-            
-            # Reconnect Docker
-            docker_service.reconnect(docker_socket)
-        
-        return jsonify({'success': True})
-        
+        cleaned = clean_settings(data, current)
+        key_text = None
+        if (data.get('ssh_key_content') or '').strip():
+            key_text = validate_private_key(data['ssh_key_content'])
+            _load_private_key(key_text)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+
+    merged = dict(current)
+    merged.update(cleaned)
+    docker_type = merged.get('docker_type', 'local')
+    connection_changed = bool(SSH_KEYS & set(data))
+
+    try:
+        if docker_type == 'ssh' and connection_changed:
+            hostname, port, user, known_hosts = ssh_settings(merged)
+            try:
+                alias, key_path = ssh_files.install(hostname, port, user, known_hosts, key_text=key_text)
+            except FileNotFoundError:
+                return jsonify({'error': 'SSH private key is required (no key is installed for this host yet)'}), 400
+            cleaned['docker_socket'] = f'ssh://{alias}'
+        elif docker_type == 'local' and connection_changed:
+            cleaned['docker_socket'] = 'unix://var/run/docker.sock'
+
+        for key, value in cleaned.items():
+            ContainerConfig.set(key, value)
+        # Older versions stored the key in the database: drop it
+        ContainerConfig.delete('ssh_key_content')
+
+        if 'docker_socket' in cleaned:
+            docker_service.reconnect(cleaned['docker_socket'])
+
+        return jsonify({'success': True, 'docker_connected': docker_service.client is not None,
+                        'docker_error': docker_service.last_error})
+
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({'error': str(e)}), 500
+        logger.error(f"Saving container settings failed: {e}", exc_info=True)
+        return jsonify({'error': f'Saving settings failed: {e}'}), 500
 
 
 @admin_bp.route('/api/cleanup/expired', methods=['POST'], endpoint='api_cleanup_expired')

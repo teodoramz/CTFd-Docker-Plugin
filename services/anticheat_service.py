@@ -2,16 +2,24 @@
 Anti-Cheat Service - Flag validation and cheat detection
 """
 import logging
+from collections import namedtuple
 from datetime import datetime
 from flask import request
 from CTFd.models import db
 from ..models.flag import ContainerFlag, ContainerFlagAttempt
 from ..models.audit import ContainerAuditLog
 from .flag_service import FlagService
-from ..utils.flag_check import check_random, check_static, INCORRECT, EXPIRED, REUSE
+from ..utils.flag_check import (
+    check_random, check_static, CORRECT, INCORRECT, EXPIRED, OTHER_AFTER_SOLVE, REUSE,
+)
 from ..utils.cheat_policy import ACTION_LABELS, ban_targets, flag_fingerprint, parse_policy
 
 logger = logging.getLogger(__name__)
+
+#: Outcome of one submission. kind is a utils.flag_check verdict kind;
+#: instance_id is the instance whose random flag was submitted (None for
+#: static flags and unknown flags).
+FlagResult = namedtuple('FlagResult', 'is_correct message is_cheating kind instance_id')
 
 
 class AntiCheatService:
@@ -42,6 +50,22 @@ class AntiCheatService:
         Returns:
             (is_correct: bool, message: str, is_cheating: bool)
         """
+        return tuple(self.check_flag(challenge_id, account_id, user_id, submitted_flag))[:3]
+
+    @staticmethod
+    def _account_solved(challenge_id, account_id) -> bool:
+        from CTFd.models import Solves
+        return Solves.query.filter_by(challenge_id=challenge_id, account_id=account_id).first() is not None
+
+    def check_flag(self, challenge_id: int, account_id: int, user_id: int, submitted_flag: str) -> FlagResult:
+        """validate_flag() with the verdict kind and the flag's instance (see FlagResult)."""
+        result = self._check_flag(challenge_id, account_id, user_id, submitted_flag)
+        if isinstance(result, FlagResult):
+            return result
+        is_correct, message, is_cheating = result
+        return FlagResult(is_correct, message, is_cheating, CORRECT if is_correct else INCORRECT, None)
+
+    def _check_flag(self, challenge_id, account_id, user_id, submitted_flag):
         # Get challenge to check flag mode
         from ..models.challenge import ContainerChallenge
         challenge = ContainerChallenge.query.get(challenge_id)
@@ -106,7 +130,8 @@ class AntiCheatService:
         def lookup(h, cid):
             return ContainerFlag.query.filter_by(flag_hash=h, challenge_id=cid).first()
 
-        verdict, flag_record = check_random(flag_hash, challenge_id, account_id, lookup)
+        verdict, flag_record = check_random(flag_hash, challenge_id, account_id, lookup,
+                                            submitter_solved=self._account_solved(challenge_id, account_id))
 
         if verdict.kind in (INCORRECT, EXPIRED):
             attempt.is_correct = False
@@ -115,7 +140,37 @@ class AntiCheatService:
             db.session.commit()
 
             logger.info(f"Account {account_id} submitted a {verdict.kind} flag for challenge {challenge_id}")
-            return (False, verdict.message, False)
+            return FlagResult(False, verdict.message, False, verdict.kind,
+                              flag_record.instance_id if flag_record else None)
+
+        # Another account's flag from an account that already solved the
+        # challenge (e.g. while replaying it): nothing can be gained, so it
+        # is recorded and audited, but it is not a cheat detection
+        if verdict.kind == OTHER_AFTER_SOLVE:
+            attempt.is_correct = False
+            attempt.is_cheating = False
+            attempt.flag_owner_account_id = flag_record.account_id
+            audit_log = ContainerAuditLog(
+                event_type='flag_of_other_account_after_solve',
+                challenge_id=challenge_id,
+                account_id=account_id,
+                user_id=user_id,
+                details={
+                    'submitted_flag_hash': flag_hash,
+                    'actual_owner_account_id': flag_record.account_id,
+                    'flag_status': flag_record.flag_status,
+                    'ip_address': ip_address,
+                },
+                severity='warning',
+                ip_address=ip_address,
+                user_agent=user_agent
+            )
+            db.session.add(attempt)
+            db.session.add(audit_log)
+            db.session.commit()
+            logger.info(f"Account {account_id} (already solved) submitted a flag of account "
+                        f"{flag_record.account_id} for challenge {challenge_id}")
+            return FlagResult(False, verdict.message, False, verdict.kind, None)
 
         # Flag belongs to a different account → CHEATING
         if verdict.kind == REUSE:
@@ -187,7 +242,7 @@ class AntiCheatService:
                 )
             
             # Don't reveal to user that flag reuse was detected
-            return (False, "Incorrect", True)
+            return FlagResult(False, "Incorrect", True, REUSE, None)
         
         # 7. Flag is correct and belongs to this account
         if flag_record.account_id == account_id:
@@ -199,7 +254,7 @@ class AntiCheatService:
                 db.session.commit()
                 
                 logger.info(f"Account {account_id} re-submitted already solved challenge {challenge_id}")
-                return (True, "Already solved", False)
+                return FlagResult(True, "Already solved", False, verdict.kind, flag_record.instance_id)
             
             # 7.2. First correct submission
             flag_record.mark_as_submitted(user_id, ip_address)
@@ -230,7 +285,7 @@ class AntiCheatService:
             
             logger.info(f"Account {account_id} correctly solved challenge {challenge_id}")
             
-            return (True, "Correct!", False)
+            return FlagResult(True, "Correct!", False, CORRECT, flag_record.instance_id)
         
         # 8. Fallback
         return (False, "Unexpected error", False)

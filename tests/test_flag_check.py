@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from utils.flag_check import (
-    ALREADY_SOLVED, CORRECT, EXPIRED, INCORRECT, REUSE, check_random, check_static,
+    ALREADY_SOLVED, CORRECT, EXPIRED, INCORRECT, OTHER_AFTER_SOLVE, REUSE, check_random, check_static,
 )
 
 
@@ -120,3 +120,44 @@ def test_static_compare_is_constant_time(monkeypatch):
     assert check_static('CTF{ü}', 'CTF{ü}').is_correct
     assert calls == [('CTF{ü}'.encode(), 'CTF{ü}'.encode())]
     assert not check_static(None, 'CTF{a}').is_correct
+
+
+# --- replay (allow_start_after_solve) ------------------------------------------
+# CTFd 3.8 still calls the plugin's attempt() for an account that has already
+# solved the challenge (it answers "<message> but you already solved this" and
+# never records a second solve). These are the verdicts the plugin gives then.
+
+def replay_table():
+    table = FakeFlagTable()
+    table.add('first', challenge_id=1, account_id=10, status='submitted_correct')  # the solve
+    table.add('replay', challenge_id=1, account_id=10)                             # new instance
+    table.add('other', challenge_id=1, account_id=11)                              # another player
+    return table
+
+
+def test_replay_flag_of_the_new_instance_is_correct_not_cheating():
+    verdict, record = check_random('replay', 1, 10, replay_table().lookup, submitter_solved=True)
+    assert verdict.kind == CORRECT and not verdict.is_cheating
+    assert record.flag_status == 'temporary'
+
+
+def test_old_flag_during_a_replay_is_already_solved():
+    # must not be mistaken for a fresh solve (the plugin only stops the
+    # instance on CORRECT, so the replay instance keeps running)
+    verdict, _ = check_random('first', 1, 10, replay_table().lookup, submitter_solved=True)
+    assert verdict.kind == ALREADY_SOLVED and not verdict.is_cheating
+
+
+def test_other_players_flag_after_solving_is_not_a_cheat_alert():
+    verdict, record = check_random('other', 1, 10, replay_table().lookup, submitter_solved=True)
+    assert verdict.kind == OTHER_AFTER_SOLVE
+    assert not verdict.is_correct and not verdict.is_cheating
+    assert verdict.message == "Incorrect"
+    assert record.account_id == 11
+
+
+def test_replay_flag_given_to_a_player_who_has_not_solved_is_still_reuse():
+    # account 11 has not solved: sharing the replay flag is still cheating
+    verdict, record = check_random('replay', 1, 11, replay_table().lookup, submitter_solved=False)
+    assert verdict.kind == REUSE and verdict.is_cheating
+    assert record.account_id == 10

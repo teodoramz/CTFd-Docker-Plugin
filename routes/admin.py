@@ -228,6 +228,7 @@ def settings():
         'max_concurrent_provisions': ContainerConfig.get('max_concurrent_provisions', '4'),
         'container_discord_webhook_url': ContainerConfig.get('container_discord_webhook_url', ''),
         'cheat_autoban': ContainerConfig.get('cheat_autoban', 'off'),
+        'allow_start_after_solve': ContainerConfig.get('allow_start_after_solve', 'false'),
     }
     
     # Get Docker status

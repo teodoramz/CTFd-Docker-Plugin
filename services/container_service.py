@@ -19,6 +19,7 @@ from ..utils.errors import (
     AlreadySolved, ChallengeUnavailable, ContainerLimitReached,
     DockerUnavailable, ProvisioningBusy, RenewalLimitReached, StartInProgress,
 )
+from ..utils.access import may_start
 from ..utils.caps import split_caps
 from ..utils.lifetime import renewals_left
 from ..utils.limits import limit_message, parse_limit
@@ -71,13 +72,18 @@ class ContainerService:
                 self._provisions_in_flight -= 1
     
     def check_can_start(self, challenge, account_id: int):
-        """Raise when the account may not start an instance of this challenge."""
+        """
+        Raise when the account may not start an instance of this challenge:
+        a solved challenge cannot be started again unless the global setting
+        allow_start_after_solve is on (replay for learning events).
+        """
         from CTFd.models import Solves
+        from ..models.config import ContainerConfig
         already_solved = Solves.query.filter_by(
             challenge_id=challenge.id,
             account_id=account_id
-        ).first()
-        if already_solved:
+        ).first() is not None
+        if not may_start(already_solved, ContainerConfig.get('allow_start_after_solve', 'false')):
             raise AlreadySolved("Challenge already solved - cannot create new instance")
 
     def get_active_instance(self, challenge_id: int, account_id: int):

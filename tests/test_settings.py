@@ -75,3 +75,10 @@ def test_renewal_length_setting():
     for bad in ('0', '1441', 'x'):
         with pytest.raises(ValueError):
             clean_settings({'renew_extension_minutes': bad}, CURRENT)
+
+
+def test_allow_start_after_solve_setting():
+    assert clean_settings({'allow_start_after_solve': 'on'}, CURRENT) == {'allow_start_after_solve': 'true'}
+    assert clean_settings({'allow_start_after_solve': 'false'}, CURRENT) == {'allow_start_after_solve': 'false'}
+    with pytest.raises(ValueError):
+        clean_settings({'allow_start_after_solve': 'sometimes'}, CURRENT)

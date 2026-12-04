@@ -50,6 +50,7 @@ from .utils.flag_pattern import FlagPatternError, flag_fields
 from .utils.lifetime import clean_lifetime_fields
 from .utils.rootfs import clean_rootfs_fields
 from .utils.caps import CapabilityError, caps_text
+from .utils.flag_check import CORRECT as FLAG_CORRECT
 from .routes.user import set_services as set_user_services
 from .routes.admin import set_services as set_admin_services
 
@@ -484,25 +485,37 @@ class ContainerChallengeType(BaseChallenge):
         import logging
         logger = logging.getLogger(__name__)
         
-        is_correct, message, is_cheating = anticheat_service.validate_flag(
+        result = anticheat_service.check_flag(
             challenge_id=challenge.id,
             account_id=account_id,
             user_id=user.id,
             submitted_flag=submitted_flag
         )
-        
-        logger.info(f"Flag validation result: is_correct={is_correct}, message='{message}', is_cheating={is_cheating}")
-        
-        # If correct, stop container
-        if is_correct:
+        is_correct, message = result.is_correct, result.message
+
+        logger.info(f"Flag validation result: is_correct={is_correct}, kind={result.kind}, "
+                    f"is_cheating={result.is_cheating}")
+
+        # A fresh correct flag stops the instance it belongs to. A flag that
+        # was already submitted ("Already solved") stops nothing: with
+        # allow_start_after_solve the account may be replaying the challenge
+        # in a new instance, which an old flag must not tear down.
+        if is_correct and result.kind == FLAG_CORRECT:
             logger.info(f"Correct flag submitted for challenge {challenge.id} by account {account_id}")
-            # Find and stop container instance
-            instance = ContainerInstance.query.filter_by(
-                challenge_id=challenge.id,
-                account_id=account_id,
-                status='running'
-            ).first()
-            
+            instance = None
+            if result.instance_id:
+                instance = ContainerInstance.query.filter(
+                    ContainerInstance.id == result.instance_id,
+                    ContainerInstance.status.in_(['running', 'provisioning'])
+                ).first()
+            if instance is None and result.instance_id is None:
+                # Static flag: the account's running instance of this challenge
+                instance = ContainerInstance.query.filter_by(
+                    challenge_id=challenge.id,
+                    account_id=account_id,
+                    status='running'
+                ).first()
+
             if instance:
                 logger.info(f"Stopping instance {instance.uuid} after successful solve")
                 from . import container_service
@@ -827,6 +840,7 @@ def _initialize_default_config():
         'default_timeout': '60',
         'max_renewals': '3',
         'renew_extension_minutes': '5',
+        'allow_start_after_solve': 'false',
         'max_memory': '512m',
         'max_cpu': '0.5',
     }

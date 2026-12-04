@@ -1,4 +1,4 @@
-from utils.access import is_playable, prerequisites_met
+from utils.access import is_playable, may_start, prerequisites_met, start_allowed_after_solve
 
 
 def test_no_requirements():
@@ -32,3 +32,18 @@ def test_locked_by_prerequisite_is_not_playable():
 
 def test_admin_bypasses_everything():
     assert is_playable('hidden', {'prerequisites': [1]}, [], [1], admin=True)
+
+
+def test_solved_challenge_cannot_be_started_by_default():
+    assert may_start(False, None)
+    assert may_start(False, 'false')
+    assert not may_start(True, None)
+    assert not may_start(True, 'false')
+    assert not may_start(True, '')
+
+
+def test_allow_start_after_solve_lets_players_replay():
+    assert may_start(True, 'true')
+    assert may_start(False, 'true')
+    assert start_allowed_after_solve('TRUE') and start_allowed_after_solve('on')
+    assert not start_allowed_after_solve('nope')

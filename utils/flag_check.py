@@ -16,6 +16,9 @@ ALREADY_SOLVED = 'already_solved'
 INCORRECT = 'incorrect'
 EXPIRED = 'expired'
 REUSE = 'reuse'
+#: Another account's flag, submitted by an account that has already solved
+#: the challenge: it cannot earn anything, so it is not counted as cheating
+OTHER_AFTER_SOLVE = 'other_account_after_solve'
 
 
 def check_static(submitted: str, expected: str) -> Verdict:
@@ -28,7 +31,7 @@ def check_static(submitted: str, expected: str) -> Verdict:
     return Verdict(False, "Incorrect", False, INCORRECT)
 
 
-def check_random(flag_hash: str, challenge_id: int, account_id: int, lookup):
+def check_random(flag_hash: str, challenge_id: int, account_id: int, lookup, submitter_solved=False):
     """
     Verdict for a random-mode challenge (one flag per account and instance).
 
@@ -39,6 +42,12 @@ def check_random(flag_hash: str, challenge_id: int, account_id: int, lookup):
         lookup: callable(flag_hash, challenge_id) returning the issued flag
             record for *that challenge* (attributes ``account_id`` and
             ``flag_status``) or None
+        submitter_solved: the submitting account has already solved this
+            challenge. CTFd still asks the plugin about such submissions (for
+            its "... but you already solved this" message), and with
+            ``allow_start_after_solve`` players replay solved challenges.
+            Another account's flag can earn them nothing then, so it is
+            reported as OTHER_AFTER_SOLVE, not as reuse.
 
     The lookup is always scoped to the challenge being submitted. A flag that
     was issued for a different challenge is therefore just incorrect here,
@@ -54,6 +63,9 @@ def check_random(flag_hash: str, challenge_id: int, account_id: int, lookup):
         return Verdict(False, "Incorrect", False, INCORRECT), None
 
     if record.account_id != account_id:
+        if submitter_solved:
+            # Nothing to gain: no cheat alert, no ban
+            return Verdict(False, "Incorrect", False, OTHER_AFTER_SOLVE), record
         # Another account's flag for this very challenge: shared flag.
         # The submitter only ever sees "Incorrect".
         return Verdict(False, "Incorrect", True, REUSE), record

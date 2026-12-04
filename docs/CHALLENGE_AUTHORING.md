@@ -169,6 +169,9 @@ writable directories; list them in **tmpfs mounts**, comma separated, each
   Without `size` the kernel default (half of the host's RAM) applies;
   tmpfs content counts against the container's memory limit. Giving a
   `size` is recommended.
+- Docker mounts every tmpfs `noexec,nosuid,nodev` unless told otherwise:
+  add `exec` (e.g. `/tmp:size=16m,exec`) when the challenge must run
+  programs from it.
 - tmpfs mounts also work without a read-only root filesystem.
 - In compose challenges both settings apply to **every** service.
 

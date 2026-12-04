@@ -72,13 +72,25 @@ function attachExpiryTicker(challenge_id, timestampMs, expiryElement) {
     expiryTickerInterval = setInterval(tick, 1000);
 }
 
-// "Extend Time" -> "Extend +10m" once the server says how long a renewal is
-function setExtendLabel(minutes) {
+// Set when the instance has no renewal left: the Extend button stays disabled
+var extendExhausted = false;
+
+// "Extend Time" -> "Extend +10m (2 left)" once the server says how long a
+// renewal is and how many are left (the challenge's own limit or the global one)
+function setExtendLabel(minutes, left) {
     const n = parseInt(minutes, 10);
+    const remaining = parseInt(left, 10);
     const btn = document.getElementById("extend-chal");
-    if (!btn || !Number.isInteger(n) || n < 1) return;
+    if (!btn) return;
     const label = btn.querySelector('small') || btn;
-    label.textContent = ' Extend +' + n + 'm ';
+    extendExhausted = Number.isInteger(remaining) && remaining < 1;
+    if (extendExhausted) {
+        label.textContent = ' No extensions left ';
+        btn.disabled = true;
+        return;
+    }
+    if (!Number.isInteger(n) || n < 1) return;
+    label.textContent = ' Extend +' + n + 'm' + (Number.isInteger(remaining) ? ' (' + remaining + ' left)' : '') + ' ';
 }
 
 function resetAlert() {
@@ -98,7 +110,7 @@ function resetAlert() {
 
 function enableButtons() {
     document.getElementById("create-chal").disabled = false;
-    document.getElementById("extend-chal").disabled = false;
+    document.getElementById("extend-chal").disabled = extendExhausted;
     document.getElementById("terminate-chal").disabled = false;
     const restartBtnEnable = document.getElementById("restart-chal");
     if (restartBtnEnable) restartBtnEnable.disabled = false;
@@ -210,7 +222,7 @@ function view_container_info(challenge_id) {
 
                 // Display connection info based on type
                 renderConnectionInfo(data.connection, alert);
-                setExtendLabel(data.renew_minutes);
+                setExtendLabel(data.renew_minutes, data.renewals_left);
                 hideChallengeCreate();
                 toggleChallengeUpdate();
             } else {
@@ -283,7 +295,7 @@ function container_request(challenge_id) {
 
                 // Display connection info based on type
                 renderConnectionInfo(data.connection, alert);
-                setExtendLabel(data.renew_minutes);
+                setExtendLabel(data.renew_minutes, data.renewals_left);
                 hideChallengeCreate();
                 toggleChallengeUpdate();
             }
@@ -417,7 +429,7 @@ function container_restart(challenge_id) {
 
                 // Display connection info based on type
                 renderConnectionInfo(data.connection, alert);
-                setExtendLabel(data.renew_minutes);
+                setExtendLabel(data.renew_minutes, data.renewals_left);
                 hideChallengeCreate();
                 toggleChallengeUpdate();
             }

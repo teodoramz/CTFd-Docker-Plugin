@@ -19,6 +19,9 @@ from ..utils.errors import (
     AlreadySolved, ChallengeUnavailable, ContainerLimitReached,
     DockerUnavailable, ProvisioningBusy, RenewalLimitReached, StartInProgress,
 )
+from ..utils.access import may_start
+from ..utils.caps import split_caps
+from ..utils.lifetime import renewals_left
 from ..utils.limits import limit_message, parse_limit
 from ..utils.naming import container_base_name
 from ..utils.ports import endpoint_view, label_slug, ports_map_key
@@ -69,13 +72,18 @@ class ContainerService:
                 self._provisions_in_flight -= 1
     
     def check_can_start(self, challenge, account_id: int):
-        """Raise when the account may not start an instance of this challenge."""
+        """
+        Raise when the account may not start an instance of this challenge:
+        a solved challenge cannot be started again unless the global setting
+        allow_start_after_solve is on (replay for learning events).
+        """
         from CTFd.models import Solves
+        from ..models.config import ContainerConfig
         already_solved = Solves.query.filter_by(
             challenge_id=challenge.id,
             account_id=account_id
-        ).first()
-        if already_solved:
+        ).first() is not None
+        if not may_start(already_solved, ContainerConfig.get('allow_start_after_solve', 'false')):
             raise AlreadySolved("Challenge already solved - cannot create new instance")
 
     def get_active_instance(self, challenge_id: int, account_id: int):
@@ -220,8 +228,11 @@ class ContainerService:
             self.stop_instance(old, user_id, reason='expired')
         
         # 5. Create instance record (status=pending)
-        # Set expiration based on global timeout setting
-        expires_at = datetime.utcnow() + timedelta(minutes=challenge.get_timeout_minutes())
+        # Expiry: the challenge's own timeout when set, else the global one.
+        # The Redis key, the Docker label and the 1-minute sweep all follow
+        # this expires_at.
+        timeout_minutes = challenge.get_timeout_minutes()
+        expires_at = datetime.utcnow() + timedelta(minutes=timeout_minutes)
         
         # Generate flag
         flag_plaintext = self.flag_service.generate_unique_flag(challenge, account_id=account_id)
@@ -252,7 +263,8 @@ class ContainerService:
             challenge_id=challenge_id,
             account_id=account_id,
             user_id=user_id,
-            details={'expires_at': expires_at.isoformat()}
+            details={'expires_at': expires_at.isoformat(), 'timeout_minutes': timeout_minutes,
+                     'max_renewals': challenge.get_max_renewals()}
         )
         
         db.session.commit()
@@ -397,13 +409,16 @@ class ContainerService:
                                 f'traefik.http.services.{service_name}.loadbalancer.server.port': str(e['port']),
                             })
 
-                    cap_list = []
-                    if challenge.capabilities:
-                        cap_list = [cap.strip() for cap in challenge.capabilities.split(',') if cap.strip()]
+                    # Validated when saved; filtered again in create_container
+                    cap_list = split_caps(challenge.capabilities)
 
                     security_options = []
                     if getattr(challenge, 'no_new_privileges', True):
                         security_options.append('no-new-privileges:true')
+
+                    # Read-only root filesystem + tmpfs (validated when saved;
+                    # a bad stored value fails here without retrying)
+                    read_only, tmpfs = self._rootfs_options(challenge)
 
                     result = self.docker.create_container(
                         image=challenge.image,
@@ -419,7 +434,9 @@ class ContainerService:
                         
                         cap_add=cap_list if cap_list else None,
                         cap_drop=['ALL'] if getattr(challenge, 'drop_all_caps', True) else None,
-                        security_opt=security_options if security_options else None
+                        security_opt=security_options if security_options else None,
+                        read_only=read_only,
+                        tmpfs=tmpfs
                     )
                     
                     # Verify the container actually stays up before exposing
@@ -550,6 +567,9 @@ class ContainerService:
         services = parse_compose(challenge.compose_yaml)
         entry = get_entry_service(services)
         endpoints = compose_endpoints(services, challenge.container_connection_type)
+        # Read-only root filesystem and tmpfs apply to every service (checked
+        # before anything is created on the Docker host)
+        read_only, tmpfs = self._rootfs_options(challenge)
 
         network_name = f"ctfd-inst-{instance.uuid[:8]}"
         if not self.docker.create_network(
@@ -608,7 +628,9 @@ class ContainerService:
                     network_aliases=[svc['name']],
                     cap_add=svc['cap_add'] or None,
                     cap_drop=['ALL'] if getattr(challenge, 'drop_all_caps', True) else None,
-                    security_opt=security_options if security_options else None
+                    security_opt=security_options if security_options else None,
+                    read_only=read_only,
+                    tmpfs=tmpfs
                 )
                 container_ids.append(result['container_id'])
                 if svc['name'] == entry['name']:
@@ -676,6 +698,21 @@ class ContainerService:
         )
         db.session.commit()
 
+    @staticmethod
+    def _rootfs_options(challenge):
+        """
+        (read_only, tmpfs dict or None) for create_container. A tmpfs list
+        that does not validate (stored by hand or before validation existed)
+        fails provisioning with the reason instead of starting the container
+        without it.
+        """
+        from ..utils.rootfs import TmpfsError
+        try:
+            tmpfs = challenge.get_tmpfs()
+        except TmpfsError as e:
+            raise NonRetryableProvisionError(f"Invalid tmpfs setting: {e}")
+        return challenge.get_read_only_rootfs(), (tmpfs or None)
+
     def renew_instance(self, instance: ContainerInstance, user_id: int) -> ContainerInstance:
         """
         Renew (extend) container expiration
@@ -688,10 +725,10 @@ class ContainerService:
             Updated instance
         """
         challenge = ContainerChallenge.query.get(instance.challenge_id)
-        
-        # Check renewal limit
+
+        # Check renewal limit (the challenge's own value, else the global one)
         max_renewals = challenge.get_max_renewals()
-        if instance.renewal_count >= max_renewals:
+        if renewals_left(instance.renewal_count, max_renewals) < 1:
             raise RenewalLimitReached(f"Maximum renewals ({max_renewals}) reached")
         
         # Extend expiration by the configured amount (default 5 minutes)

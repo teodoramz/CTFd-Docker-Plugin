@@ -18,7 +18,7 @@ A comprehensive CTFd plugin that enables dynamic Docker container challenges wit
 ### Container Management
 - **Dynamic Container Spawning**: Each team/user gets their own isolated Docker container
 - **Multi-Container Challenges (docker-compose)**: Define several services per challenge (e.g. web + database); each instance gets a dedicated network with service-name DNS
-- **Automatic Lifecycle Management**: Containers auto-expire after configurable timeout
+- **Automatic Lifecycle Management**: Containers auto-expire after a configurable timeout (global, or per challenge with its own renewal limit)
 - **Startup Verification**: A container that crashes right after start fails provisioning with its log lines instead of being shown to the player
 - **Self-Healing**: Every minute the plugin reconciles the database with Docker — dead containers are cleaned up, orphaned containers are removed, stuck instances are recovered
 - **Player Controls**: Fetch / Extend / **Restart** / Terminate buttons on the challenge page, with copy-to-clipboard for connection commands
@@ -32,7 +32,7 @@ A comprehensive CTFd plugin that enables dynamic Docker container challenges wit
 - **Subdomain routing**: Generate a subdomain for each http endpoint of a challenge (ssh/tcp endpoints stay on host:port). Read more [here](./SUBDOMAIN_INFO.md)
 
 ### Security
-- **Capabilities Control**: Drop all Docker capabilities by default, add back only whitelisted ones per challenge
+- **Capabilities Control**: Drop all Docker capabilities by default, add back only allowed ones per challenge (anything else is refused when saving); optional read-only root filesystem with tmpfs mounts
 - **no-new-privileges**: Enabled by default per challenge
 - **Network Isolation**: Hybrid strategy (see Security Considerations below)
 
@@ -164,8 +164,9 @@ Every challenge container starts with:
 - **All capabilities dropped** (`cap_drop=ALL`) — re-add only what the image needs, from a server-side whitelist
 - **no-new-privileges** security option
 - **Memory / CPU / PIDs limits** (global defaults, per-challenge overrides)
+- Optional **read-only root filesystem** with **tmpfs mounts** for the directories the image writes to (e.g. `/tmp:size=16m, /run`)
 
-Typical SSH challenge capabilities: `CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE`. Unknown or non-whitelisted capabilities are silently dropped and logged.
+Typical SSH challenge capabilities: `CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE`. Allowed: `AUDIT_WRITE, CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, KILL, NET_ADMIN, NET_BIND_SERVICE, NET_RAW, SETGID, SETUID, SYS_ADMIN, SYS_CHROOT, SYS_PTRACE`. A challenge asking for anything else (a typo, `SYS_MODULE`, `ALL`, ...) is refused when it is saved — in the forms, the CSV import, the API and compose `cap_add` — with the reason. See [Security & capabilities](./docs/CHALLENGE_AUTHORING.md#security--capabilities).
 
 ## Configuration
 
@@ -179,9 +180,10 @@ Access admin panel: **Admin → Plugin → Containers → Settings**
    - Remote SSH: set hostname, port, user, key and add the target server public key to know hosts file
    ![](./image-readme/sshconfig.png)
 - **Connection Hostname**: **CRITICAL - Set to separate domain/IP** (see Security above)
-- **Container Timeout**: Minutes before auto-expiration (default: 60)
-- **Max Renewals**: How many times users can extend (default: 3)
+- **Container Timeout**: Minutes before auto-expiration (default: 60); a challenge can set its own
+- **Max Renewals**: How many times users can extend (default: 3); a challenge can set its own
 - **Renewal Length**: Minutes one "Extend" adds (default: 5)
+- **Allow starting a challenge again after it is solved** (default: off): lets a team replay a solved challenge; its flags then answer "already solved" (no second solve, no points, no false cheat alerts)
 - **Port Range**: Starting port for container mapping (default: 30000)
 - **Max Concurrent Containers (per User/Team)**: default 3
 - **Max Simultaneous Provisions (global)**: how many containers the platform starts at once (default: 4); extra requests get a "try again in a few seconds" message
@@ -216,14 +218,16 @@ Challenge images must be present on the Docker host **before** instances can sta
 
 4. **Resource Limits (optional):** per-challenge Memory / CPU / PIDs overrides — leave empty to use the global defaults
 
-5. **Security & Privileges:** drop-all-capabilities toggle, whitelist of capabilities to re-add, no-new-privileges toggle
+5. **Instance Lifetime (optional):** per-challenge lifetime in minutes and max renewals — empty or 0 = the global settings (shown as placeholders). See [Instance lifetime](./docs/CHALLENGE_AUTHORING.md#instance-lifetime)
 
-6. **Set Flag Pattern:**
+6. **Security & Privileges:** drop-all-capabilities toggle, capabilities to re-add (from the allowed list), no-new-privileges toggle, read-only root filesystem and tmpfs mounts
+
+7. **Set Flag Pattern:**
    - Static: `CTF{my_static_flag}`
    - Random: `CTF{prefix_<ran_16>_suffix}`: `<ran_N>` generates exactly N random characters
 ![](./image-readme/flag.png)
 
-7. **Choose Scoring:**
+8. **Choose Scoring:**
    - **Standard**: Fixed points
    - **Dynamic**: Initial value, decay rate, minimum value, decay function
 ![alt text](./image-readme/score.png)
@@ -250,7 +254,7 @@ services:
 
 How it works per instance:
 - A **dedicated bridge network** is created (`ctfd-inst-<uuid>`); services resolve each other by name; instances of different teams cannot reach each other
-- Services start in **dependency order** (`depends_on`), each with the standard hardening (drop-all capabilities + per-service `cap_add` whitelist, no-new-privileges, memory/CPU/PIDs limits)
+- Services start in **dependency order** (`depends_on`), each with the standard hardening (drop-all capabilities + per-service `cap_add` from the allowed list, no-new-privileges, memory/CPU/PIDs limits, and the challenge's read-only root filesystem and tmpfs mounts when set)
 - The `FLAG` environment variable is injected into **every** service, and `{FLAG}` placeholders in commands/environment are substituted
 - Only container ports listed under `ports:` are published (host side is allocated automatically); at least one service must publish a port. Entries are classic (`"80"`, `"8080:80"`, host side ignored) or labelled (`"ssh:22:ssh"`); unlabelled ports are labelled after their service. Labels must be unique across services. Compose endpoints are always published host ports (no subdomain routing)
 - On stop/expire/solve, **all** service containers and the instance network are removed; the reconcile job cleans up any leftovers
@@ -270,30 +274,36 @@ The CSV import also accepts a `compose_yaml` column (quote the multi-line YAML);
 #### Example CSV
 
 ```csv
-name,category,description,image,port_spec,ssh_username,command,connection_type,connection_info,capabilities,drop_all_caps,no_new_privileges,memory_limit,cpu_limit,flag_pattern,scoring_type,value,initial,decay,minimum,decay_function,state
-Web Challenge,Web,Find the flag in web app,nginx:latest,web:80:http,,,http,Access via browser,,true,true,,,CTF{web_<ran_8>},dynamic,,500,25,100,logarithmic,visible
-Simple Challenge,Misc,Easy one,alpine:latest,service:1337:tcp,,,tcp,Just connect,,true,true,,,CTF{static_flag},standard,50,,,,standard,visible
-Web Terminal Lab,Pwn,Terminal and SSH,mylab:1.0,"terminal:7681:http, ssh:22:ssh, web:80:http",student,,http,user student pass student,"CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE",true,true,1g,1.0,CTF{<ran_16>},dynamic,,500,20,100,logarithmic,visible
+name,category,description,image,port_spec,ssh_username,command,connection_type,connection_info,capabilities,drop_all_caps,no_new_privileges,memory_limit,cpu_limit,pids_limit,timeout_minutes,max_renewals,read_only_rootfs,tmpfs,flag_pattern,scoring_type,value,initial,decay,minimum,decay_function,state,compose_yaml
+Web Challenge,Web,Find the flag in web app,nginx:latest,web:80:http,,,http,Access via browser,"CHOWN,SETUID,SETGID,NET_BIND_SERVICE",true,true,,,,30,,true,"/tmp:size=16m, /var/cache/nginx:size=16m, /run",CTF{web_<ran_8>},dynamic,,500,25,100,logarithmic,visible,
+Simple Challenge,Misc,Easy one,alpine:latest,service:1337:tcp,,,tcp,Just connect,,true,true,,,,,,false,,CTF{static_flag},standard,50,,,,standard,visible,
+Web Terminal Lab,Pwn,Terminal and SSH,mylab:1.0,"terminal:7681:http, ssh:22:ssh, web:80:http",student,,http,user student pass student,"CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE",true,true,1g,1.0,,90,5,false,,CTF{<ran_16>},dynamic,,500,20,100,logarithmic,visible,
 ```
 
 **Optional columns** (defaults apply when left empty):
 
 | Column | Description | Default |
 |--------|-------------|---------|
-| `capabilities` | Comma- or semicolon-separated Linux capabilities to add back (e.g. `"CHOWN,SETUID,SETGID"`). Quote the value if you use commas. Only whitelisted capabilities are applied at container start; unknown ones are dropped with a warning in the logs. | empty |
+| `capabilities` | Comma- or semicolon-separated Linux capabilities to add back (e.g. `"CHOWN,SETUID,SETGID"`). Quote the value if you use commas. A row with an unknown or not allowed capability is refused with the reason. | empty |
 | `drop_all_caps` | `true`/`false` — drop all default Docker capabilities | `true` |
 | `no_new_privileges` | `true`/`false` — set the `no-new-privileges` security option | `true` |
 | `port_spec` | Labelled ports, e.g. `"terminal:7681:http, ssh:22:ssh"`. Quote the value (it contains commas). Older files with `internal_port` / `internal_ports` (`"80,22"`) columns still import. | `22` |
 | `ssh_username` | User in the ssh command shown to players | `ctf` |
 | `memory_limit` | Per-challenge memory override (e.g. `1g`, `256m`) | global setting |
 | `cpu_limit` | Per-challenge CPU override (e.g. `1.0`) | global setting |
+| `pids_limit` | Per-challenge process limit | 100 |
+| `timeout_minutes` | Instance lifetime in minutes (1–10080); empty or 0 = global | global setting |
+| `max_renewals` | How often a player may extend (1–1000); empty or 0 = global | global setting |
+| `read_only_rootfs` | `true`/`false` — mount the image read-only | `false` |
+| `tmpfs` | Writable tmpfs mounts, quoted: `"/tmp:size=16m, /run"` | empty |
+| `compose_yaml` | Multi-container definition (quoted multi-line YAML) | empty |
 
 **⚠️ IMPORTANT:** Docker image MUST include version tag (`:latest`, `:20.04`, etc.) and must already be pulled on the Docker host — images are not pulled automatically at instance start (use the Pull Docker Image card in Settings).
 
 3. **Upload CSV** and wait for import to complete
 4. **Check results**: Success/error messages will be displayed
 
-A downloadable template is available on the Import page, and a ready-to-edit `sample_import.csv` ships with the plugin.
+A downloadable template is available on the Import page, and a ready-to-edit `sample_import.csv` ships with the plugin. The Import page also exports all existing container challenges in this format (`/admin/containers/export-challenges`), ready to import into another CTFd.
 
 ### Testing a Challenge (Dry Run)
 
@@ -324,8 +334,8 @@ Before the CTF starts, validate every challenge from **Admin → Containers → 
 
 ### Container Lifecycle
 
-- **Initial Timeout**: Set by admin (default: 60 minutes)
-- **Extend**: Users can extend by the configured renewal length (default 5 minutes, up to the max renewals limit), added on top of the remaining time
+- **Initial Timeout**: The challenge's own lifetime, else the global Container Timeout (default: 60 minutes)
+- **Extend**: Users can extend by the configured renewal length (default 5 minutes), added on top of the remaining time, up to the challenge's max renewals (else the global limit); the button shows how many extensions are left
 - **Restart**: Stops the current instance and provisions a fresh one with a **new flag**
 - **Auto-Expire**: Container killed exactly at expiration time
 - **Auto-Stop**: Container killed when flag submitted correctly
@@ -336,6 +346,7 @@ Before the CTF starts, validate every challenge from **Admin → Containers → 
 - **Static Flags**: Same for all teams
 - **Random Flags**: Unique per team, auto-generated
 - **Anti-Cheat**: Submitting another team's flag is logged, audited and alerted; banning is opt-in (Settings → Auto-ban on flag reuse)
+- **Replays**: Solved challenges cannot be started again unless *Allow starting a challenge again after it is solved* is on; replay flags never score twice, and a solved team submitting someone else's flag is answered "Incorrect" and audited, not reported as a cheat
 
 ## Admin Dashboard
 
@@ -392,6 +403,7 @@ Every event the plugin records — instance lifecycle (created/started/renewed/s
 - [x] Health dashboard & infrastructure alerts
 - [x] Support docker compose file for challenge creation (multi-container challenges)
 - [x] Labelled ports (`label:port:protocol`) with per-endpoint player rows
+- [x] Per-challenge instance lifetime and renewals, read-only root filesystem with tmpfs mounts
 - [ ] Prometheus metrics endpoint
 - [ ] Multi-host Docker backend (spread instances across several daemons)
 

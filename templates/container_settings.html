@@ -183,6 +183,21 @@
 			</div>
 
 			<div class="form-group">
+				<div class="form-check">
+					<input class="form-check-input" type="checkbox" name="allow_start_after_solve"
+						id="allow_start_after_solve" value="true"
+						{{ 'checked' if settings.allow_start_after_solve == 'true' else '' }}>
+					<label class="form-check-label" for="allow_start_after_solve">Allow starting a challenge again after it is solved</label>
+				</div>
+				<small class="form-text text-muted">
+					Off (default): a solved challenge cannot be started again. On: players may replay solved
+					challenges, for practice. CTFd never awards a challenge twice; a replayed flag is answered
+					"already solved", and another player's flag submitted by someone who already solved the
+					challenge is logged but not reported as cheating.
+				</small>
+			</div>
+
+			<div class="form-group">
 				<label for="container_max_concurrent_count">Max Concurrent Containers (per User/Team)</label>
 				<input class="form-control" type="number" name="container_max_concurrent_count"
 					id="container_max_concurrent_count" placeholder="3"
@@ -431,6 +446,9 @@
 		// Fix: Checkboxes are not included if unchecked, so we manually add them
 		if (!document.getElementById('subdomain_enabled').checked) {
 			formData.append('subdomain_enabled', 'false');
+		}
+		if (!document.getElementById('allow_start_after_solve').checked) {
+			formData.append('allow_start_after_solve', 'false');
 		}
 
 		const data = Object.fromEntries(formData);

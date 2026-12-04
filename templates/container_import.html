@@ -33,6 +33,12 @@
 							comma separated and quoted, e.g. <code>"terminal:7681:http, ssh:22:ssh"</code>;
 							<code>ssh_username</code> sets the user shown in ssh commands (default <code>ctf</code>).
 							Older files with <code>internal_ports</code> / <code>internal_port</code> still work.
+							<code>timeout_minutes</code> and <code>max_renewals</code> override the global lifetime
+							settings (empty or 0 = global); <code>read_only_rootfs</code> (true/false) and
+							<code>tmpfs</code> (e.g. <code>"/tmp:size=16m, /run"</code>) set a read-only root filesystem.
+							Rows with an unknown or forbidden capability are refused.
+							<a href="{{ url_for('containers_admin.export_challenges') }}">Export the current container challenges</a>
+							in the same format.
 						</small>
 					</div>
 
@@ -170,6 +176,15 @@
 		if (data.pids_limit) {
 			challengeData.pids_limit = intOr(data.pids_limit, 100);
 		}
+
+		// Lifetime overrides (empty or 0 = global settings) and read-only
+		// root filesystem; sent as written, the server validates them
+		if (data.timeout_minutes) challengeData.timeout_minutes = data.timeout_minutes;
+		if (data.max_renewals) challengeData.max_renewals = data.max_renewals;
+		if (data.read_only_rootfs !== undefined && data.read_only_rootfs !== '') {
+			challengeData.read_only_rootfs = parseBool(data.read_only_rootfs);
+		}
+		if (data.tmpfs) challengeData.tmpfs = data.tmpfs;
 
 		// Per-challenge resource overrides (empty = global defaults)
 		if (data.memory_limit) {

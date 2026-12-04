@@ -104,19 +104,19 @@ def test_challenge_endpoints_precedence():
 
 
 def test_endpoint_views():
-    host = '10.100.6.159'
+    host = '192.0.2.10'
     web = {'label': 'web_shell', 'port': 80, 'protocol': 'http'}
     assert endpoint_view(web, host, 33000) == {
         'label': 'web shell', 'protocol': 'http', 'host': host, 'port': 33000,
-        'url': 'http://10.100.6.159:33000/'}
+        'url': 'http://192.0.2.10:33000/'}
     ssh = {'label': 'ssh', 'port': 22, 'protocol': 'ssh'}
-    assert endpoint_view(ssh, host, 33001)['command'] == 'ssh ctf@10.100.6.159 -p 33001'
-    assert endpoint_view(ssh, host, 33001, ssh_username='student')['command'] == 'ssh student@10.100.6.159 -p 33001'
+    assert endpoint_view(ssh, host, 33001)['command'] == 'ssh ctf@192.0.2.10 -p 33001'
+    assert endpoint_view(ssh, host, 33001, ssh_username='student')['command'] == 'ssh student@192.0.2.10 -p 33001'
     tcp = {'label': 'tcp', 'port': 1337, 'protocol': 'tcp'}
-    assert endpoint_view(tcp, host, 33002)['command'] == 'nc 10.100.6.159 33002'
+    assert endpoint_view(tcp, host, 33002)['command'] == 'nc 192.0.2.10 33002'
     tls = {'label': 'web', 'port': 8443, 'protocol': 'https'}
-    assert endpoint_view(tls, host, 33003)['url'] == 'https://10.100.6.159:33003/'
-    assert endpoint_view(tls, host, 443)['url'] == 'https://10.100.6.159/'
+    assert endpoint_view(tls, host, 33003)['url'] == 'https://192.0.2.10:33003/'
+    assert endpoint_view(tls, host, 443)['url'] == 'https://192.0.2.10/'
     assert endpoint_view(web, '::1', 33000)['url'] == 'http://[::1]:33000/'
 
 

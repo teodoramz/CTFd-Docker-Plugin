@@ -47,6 +47,10 @@ from .services import (
 from .routes import user_bp, admin_bp
 from .utils.ports import PortSpecError, challenge_port_fields
 from .utils.flag_pattern import FlagPatternError, flag_fields
+from .utils.lifetime import clean_lifetime_fields
+from .utils.rootfs import clean_rootfs_fields
+from .utils.caps import CapabilityError, caps_text
+from .utils.flag_check import CORRECT as FLAG_CORRECT
 from .routes.user import set_services as set_user_services
 from .routes.admin import set_services as set_admin_services
 
@@ -130,9 +134,27 @@ class ContainerChallengeType(BaseChallenge):
             raise ChallengeCreateException('Flag: a flag pattern is required, e.g. CTF{<ran_16>}')
         mapped_data.update(flags)
 
+        # Lifetime overrides: empty/0 = global setting
+        try:
+            mapped_data.update(clean_lifetime_fields(mapped_data))
+        except ValueError as e:
+            raise ChallengeCreateException(str(e))
+
+        # Read-only root filesystem and tmpfs mounts
+        try:
+            mapped_data.update(clean_rootfs_fields(mapped_data))
+        except ValueError as e:
+            raise ChallengeCreateException(str(e))
+
+        # Capabilities: unknown or forbidden ones are refused now, not at start
+        if 'capabilities' in mapped_data:
+            try:
+                mapped_data['capabilities'] = caps_text(mapped_data['capabilities'])
+            except CapabilityError as e:
+                raise ChallengeCreateException(str(e))
+
         # Convert numeric fields (forms send strings; empty means "use default")
         int_fields = ('container_initial', 'container_minimum', 'container_decay',
-                      'timeout_minutes', 'max_renewals',
                       'random_flag_length', 'pids_limit', 'value')
         for key in int_fields:
             if key in mapped_data:
@@ -215,6 +237,7 @@ class ContainerChallengeType(BaseChallenge):
         from .utils.payload import challenge_payload
 
         base = super().read(challenge)
+        lifetime = challenge.get_lifetime_summary()
         container = {
             "image": challenge.image,
             "internal_port": challenge.internal_port,
@@ -225,8 +248,11 @@ class ContainerChallengeType(BaseChallenge):
             "compose_yaml": challenge.compose_yaml,
             "connection_type": challenge.container_connection_type,
             "connection_info": challenge.container_connection_info,
+            # Stored overrides (None = global setting) and what applies now
             "timeout_minutes": challenge.timeout_minutes,
             "max_renewals": challenge.max_renewals,
+            "effective_timeout_minutes": lifetime["timeout_minutes"],
+            "effective_max_renewals": lifetime["max_renewals"],
             "flag_mode": challenge.flag_mode,
             "flag_prefix": challenge.flag_prefix,
             "flag_suffix": challenge.flag_suffix,
@@ -236,6 +262,8 @@ class ContainerChallengeType(BaseChallenge):
             "drop_all_caps": challenge.drop_all_caps,
             "no_new_privileges": challenge.no_new_privileges,
             "pids_limit": challenge.pids_limit,
+            "read_only_rootfs": bool(challenge.read_only_rootfs),
+            "tmpfs": challenge.tmpfs or "",
             # Per-challenge resource overrides (empty = global config)
             "memory_limit": challenge.memory_limit,
             "cpu_limit": challenge.cpu_limit,
@@ -282,6 +310,31 @@ class ContainerChallengeType(BaseChallenge):
             data.pop(key, None)
         for key, value in (flags or {}).items():
             setattr(challenge, key, value)
+
+        # Lifetime overrides: validated; empty/0 clears back to the global setting
+        try:
+            lifetime = clean_lifetime_fields(data)
+        except ValueError as e:
+            raise ChallengeUpdateException(str(e))
+        for key, value in lifetime.items():
+            data.pop(key, None)
+            setattr(challenge, key, value)
+
+        # Read-only root filesystem and tmpfs (empty tmpfs clears the list)
+        try:
+            rootfs = clean_rootfs_fields(data)
+        except ValueError as e:
+            raise ChallengeUpdateException(str(e))
+        for key, value in rootfs.items():
+            data.pop(key, None)
+            setattr(challenge, key, value)
+
+        # Capabilities: unknown or forbidden ones are refused now, not at start
+        if 'capabilities' in data:
+            try:
+                data['capabilities'] = caps_text(data['capabilities'])
+            except CapabilityError as e:
+                raise ChallengeUpdateException(str(e))
 
         if compose_yaml:
             # Multi-container mode: validate the compose definition up front
@@ -346,7 +399,7 @@ class ContainerChallengeType(BaseChallenge):
                 value = int(value)
             elif db_attr in ('cpu_limit',):
                 value = float(value)
-            elif db_attr in ('timeout_minutes', 'max_renewals', 'random_flag_length', 'pids_limit'):
+            elif db_attr in ('random_flag_length', 'pids_limit'):
                 value = int(value)
             # Security capabilities should be stored as booleans
             elif db_attr in ('drop_all_caps', 'no_new_privileges'):
@@ -432,25 +485,37 @@ class ContainerChallengeType(BaseChallenge):
         import logging
         logger = logging.getLogger(__name__)
         
-        is_correct, message, is_cheating = anticheat_service.validate_flag(
+        result = anticheat_service.check_flag(
             challenge_id=challenge.id,
             account_id=account_id,
             user_id=user.id,
             submitted_flag=submitted_flag
         )
-        
-        logger.info(f"Flag validation result: is_correct={is_correct}, message='{message}', is_cheating={is_cheating}")
-        
-        # If correct, stop container
-        if is_correct:
+        is_correct, message = result.is_correct, result.message
+
+        logger.info(f"Flag validation result: is_correct={is_correct}, kind={result.kind}, "
+                    f"is_cheating={result.is_cheating}")
+
+        # A fresh correct flag stops the instance it belongs to. A flag that
+        # was already submitted ("Already solved") stops nothing: with
+        # allow_start_after_solve the account may be replaying the challenge
+        # in a new instance, which an old flag must not tear down.
+        if is_correct and result.kind == FLAG_CORRECT:
             logger.info(f"Correct flag submitted for challenge {challenge.id} by account {account_id}")
-            # Find and stop container instance
-            instance = ContainerInstance.query.filter_by(
-                challenge_id=challenge.id,
-                account_id=account_id,
-                status='running'
-            ).first()
-            
+            instance = None
+            if result.instance_id:
+                instance = ContainerInstance.query.filter(
+                    ContainerInstance.id == result.instance_id,
+                    ContainerInstance.status.in_(['running', 'provisioning'])
+                ).first()
+            if instance is None and result.instance_id is None:
+                # Static flag: the account's running instance of this challenge
+                instance = ContainerInstance.query.filter_by(
+                    challenge_id=challenge.id,
+                    account_id=account_id,
+                    status='running'
+                ).first()
+
             if instance:
                 logger.info(f"Stopping instance {instance.uuid} after successful solve")
                 from . import container_service
@@ -740,6 +805,13 @@ def _ensure_schema():
             'compose_yaml': 'TEXT',
             'port_spec': 'TEXT',
             'ssh_username': 'VARCHAR(64)',
+            # Present since the first version; listed so a table created by
+            # an older fork without them still gets them
+            'timeout_minutes': 'INTEGER',
+            'max_renewals': 'INTEGER',
+            # NULL on existing rows reads as "off"
+            'read_only_rootfs': 'BOOLEAN',
+            'tmpfs': 'TEXT',
         },
         ContainerInstance.__table__.name: {'container_ids': 'JSON'},
     }
@@ -768,6 +840,7 @@ def _initialize_default_config():
         'default_timeout': '60',
         'max_renewals': '3',
         'renew_extension_minutes': '5',
+        'allow_start_after_solve': 'false',
         'max_memory': '512m',
         'max_cpu': '0.5',
     }

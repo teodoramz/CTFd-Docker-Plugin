@@ -42,3 +42,4 @@ password, key and host address is read from `secrets/` next to `scripts/`.
 | `check_labelled_ports.py` | Port spec validation, endpoints in admin order, http and ssh endpoints reachable, legacy challenges get labels. |
 | `check_compose_subdomain.py` | Labelled ports in a compose challenge; subdomain routing gives only http endpoints a subdomain. |
 | `check_expiry.py` | An expired instance is stopped and its container removed. |
+| `check_per_challenge_limits.py` | A challenge's own lifetime and renewal limit beat the global ones (3-minute instance expires); read-only root filesystem with tmpfs mounts (nginx); invalid capabilities, lifetimes and tmpfs mounts refused; `allow_start_after_solve` off and on without a second solve or false cheat entries. Needs `nginx:1.27-alpine` on the Docker host. |

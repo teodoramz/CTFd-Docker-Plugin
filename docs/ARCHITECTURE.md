@@ -48,7 +48,7 @@ flowchart LR
 
 | Model | Table | Purpose |
 |-------|-------|---------|
-| `ContainerChallenge` | `container_challenge` (joined inheritance from `challenges`) | Challenge config: image or `compose_yaml`, ports (`port_spec` = canonical `label:port:protocol` list; `internal_ports` / `internal_port` mirror its numbers for older code), `ssh_username`, command, capabilities, flag pattern, scoring, per-challenge resource overrides |
+| `ContainerChallenge` | `container_challenge` (joined inheritance from `challenges`) | Challenge config: image or `compose_yaml`, ports (`port_spec` = canonical `label:port:protocol` list; `internal_ports` / `internal_port` mirror its numbers for older code), `ssh_username`, command, capabilities, flag pattern, scoring, per-challenge resource overrides, lifetime overrides (`timeout_minutes`, `max_renewals`; NULL/0 = global), `read_only_rootfs`, `tmpfs` (canonical `"/tmp:size=16m, /run"`) |
 | `ContainerInstance` | `container_instances` | One row per spawned instance: owner account, container id(s), published ports, connection info (incl. the player `endpoints` list), flag (encrypted + hashed), status, expiry |
 | `ContainerFlag` | `container_flags` | Per-instance flag hash for anti-cheat (random flag mode only); unique `flag_hash` |
 | `ContainerFlagAttempt` | `container_flag_attempts` | Every submission attempt, incl. cheat flagging |
@@ -91,9 +91,12 @@ Notes:
 
 ## Provisioning Flow
 
-1. **Guards**: challenge exists, not already solved, per-account concurrent
-   limit (user route), **global provisioning throttle** (semaphore,
-   `max_concurrent_provisions`, default 4).
+1. **Guards**: challenge exists, not already solved (unless the setting
+   `allow_start_after_solve` is on, `utils/access.py`), per-account
+   concurrent limit (user route), **global provisioning throttle**
+   (semaphore, `max_concurrent_provisions`, default 4). `expires_at` is
+   start + the challenge's lifetime (`utils/lifetime.py`: its own value when
+   set, else `default_timeout`).
 2. **Flag**: generated (`FlagService`), encrypted on the instance, hashed for
    lookup; random-mode flags also get a `ContainerFlag` row for anti-cheat.
 3. **Ports**: allocated from the configured range; a short Redis lock (60s)
@@ -106,9 +109,18 @@ Notes:
    - *Compose mode*: a **dedicated bridge network** `ctfd-inst-<uuid8>` is
      created; services start in `depends_on` order, each with a network
      alias equal to its service name (service discovery via Docker DNS).
-   - All containers: `auto_remove`, `cap_drop=ALL` (+ whitelisted
-     `cap_add`), `no-new-privileges`, memory/CPU/PIDs limits, `FLAG` env,
-     `{FLAG}` substitution in command/environment, management labels.
+   - All containers: `auto_remove`, `cap_drop=ALL` (+ `cap_add` from the
+     allowed list, `utils/caps.py`), `no-new-privileges`, memory/CPU/PIDs
+     limits, `read_only` + `tmpfs` when the challenge sets them
+     (`utils/rootfs.py`), `FLAG` env, `{FLAG}` substitution in
+     command/environment, management labels.
+
+Challenge fields are validated when a challenge is saved (`create()` /
+`update()` of the challenge type, reached by the admin forms, the CSV import
+and the API): ports, flag pattern, compose file, capabilities, lifetime
+values and tmpfs mounts. A refused value raises CTFd's
+`ChallengeCreateException` / `ChallengeUpdateException` with the reason and
+nothing is stored.
 5. **Verification** then `running` + Redis expiration key.
 
 Images are **never pulled during provisioning** — docker-py would block a
@@ -134,8 +146,9 @@ Per-instance networks carry the same labels.
 1. **Redis keyspace notifications** (precise): a `container:expire:<uuid>`
    key with TTL is set at start; a listener thread subscribed to
    `__keyevent@<db>__:expired` stops the instance the second the key expires.
-   Renewals extend the TTL (and the DB expiry) additively; a missing key
-   is recreated. The listener reconnects (2 s to 60 s backoff) when Redis
+   Renewals extend the TTL (and the DB expiry) additively, up to the
+   challenge's `max_renewals` (else the global one); a missing key is
+   recreated. The listener reconnects (2 s to 60 s backoff) when Redis
    goes away.
 2. **APScheduler backup poller** (1 min): catches anything the listener
    missed (Redis restart, missed event, listener down).
@@ -162,11 +175,22 @@ instance is closed immediately so the player can fetch a fresh one.
   `min(8, N//2)` of them are an HMAC fingerprint of `(account, challenge)` —
   deterministic per account, so two accounts can never draw the same flag
   (a collision would otherwise trip the anti-cheat against an innocent team).
-- Validation hashes the submission and looks it up in `container_flags`:
-  - owner's own active flag → solve (instance auto-stops)
+- CTFd calls the challenge type's `attempt()` for every submission, also
+  from accounts that already solved the challenge (it then answers
+  "… but you already solved this" and never records a second solve).
+- Validation (`AntiCheatService.check_flag`, verdicts in
+  `utils/flag_check.py`) hashes the submission and looks it up in
+  `container_flags`:
+  - owner's own active flag → solve; the instance that flag belongs to is
+    stopped. Only this verdict stops an instance, so an "already solved"
+    answer for an older flag does not stop a running replay instance
   - another account's flag for the same challenge → **cheat**: audit entry +
     Discord alert (without the flag); bans only if `cheat_autoban` is
     `submitter` or `both`
+  - another account's flag submitted by an account that already solved the
+    challenge → "Incorrect" and an audit warning
+    (`flag_of_other_account_after_solve`), not a cheat: the account gains
+    nothing from it
   - any flag of a different challenge → "Incorrect" (lookup is scoped to the
     submitted challenge)
   - invalidated flag (expired instance) → "This flag has expired"
@@ -178,10 +202,12 @@ instance is closed immediately so the player can fetch a fresh one.
 
 - `assets/view.{html,js}` — challenge modal: Fetch/Extend/Restart/Terminate,
   connection rendering (single/multi-port, subdomain URLs), copy-to-clipboard,
-  expiry ticker. Emits `containers:changed` on state changes.
+  expiry ticker, Extend button with the extensions left. Emits
+  `containers:changed` on state changes.
 - `assets/board.js` — injected globally (`register_plugin_script`); colors
   challenge tiles that have an active instance (`/api/v1/containers/running`),
   refreshed every 20s and instantly via `containers:changed`.
 - `assets/create.{html,js}` / `update.{html,js}` — admin challenge forms,
-  incl. flag-pattern preview, capabilities grid, resource limits, compose
-  textarea.
+  incl. flag-pattern preview, capabilities grid (exactly the allowed list),
+  resource limits, lifetime overrides (global values as placeholders),
+  read-only root filesystem and tmpfs, compose textarea.

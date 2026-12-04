@@ -259,7 +259,9 @@ class DockerService:
         network: str = None,  # Network to connect for Traefik routing
         use_traefik: bool = False,  # Legacy: with internal_port/host_port, don't publish
         cap_add=None, cap_drop=None, security_opt=None,
-        network_aliases: list = None  # DNS aliases on the network (compose service names)
+        network_aliases: list = None,  # DNS aliases on the network (compose service names)
+        read_only: bool = False,  # read-only root filesystem
+        tmpfs: Dict[str, str] = None  # {'/tmp': 'size=16m', '/run': ''}
     ) -> Dict[str, Any]:
         """
         Create and start a container
@@ -280,6 +282,8 @@ class DockerService:
             cap_add: List of capabilities to add (e.g., ['NET_ADMIN'])
             cap_drop: List of capabilities to drop (e.g., ['ALL'])
             security_opt: List of security options (e.g., ['no-new-privileges'])
+            read_only: Mount the container's root filesystem read-only
+            tmpfs: tmpfs mounts {path: options} (writable paths in memory)
         
         Returns:
             {
@@ -356,7 +360,9 @@ class DockerService:
                 # Security options
                 cap_drop=cap_drop,  # Drop all capabilities
                 cap_add=safe_cap_add,  # Add back minimal caps
-                security_opt=security_opt  # e.g., ['no-new-privileges']
+                security_opt=security_opt,  # e.g., ['no-new-privileges']
+                read_only=bool(read_only),
+                tmpfs=tmpfs or None
             )
             
             # Register DNS aliases (compose service names) on the network.

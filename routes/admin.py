@@ -130,6 +130,14 @@ def dashboard():
     
     # Get all challenges for the filter dropdown
     all_challenges = ContainerChallenge.query.all()
+
+    # Effective lifetime/renewals per challenge (own value or global setting),
+    # read once for the table instead of once per row
+    from ..utils.lifetime import lifetime_summary
+    global_timeout = ContainerConfig.get('default_timeout', '60')
+    global_renewals = ContainerConfig.get('max_renewals', '3')
+    lifetimes = {c.id: lifetime_summary(c.timeout_minutes, c.max_renewals, global_timeout, global_renewals)
+                 for c in all_challenges}
     
     # Get stats
     total_count = ContainerInstance.query.count()
@@ -176,6 +184,7 @@ def dashboard():
     return render_template('container_dashboard.html',
                          instances=instances,
                          all_challenges=all_challenges,
+                         lifetimes=lifetimes,
                          running_count=running_count,
                          total_count=total_count,
                          health=health,
@@ -219,6 +228,7 @@ def settings():
         'max_concurrent_provisions': ContainerConfig.get('max_concurrent_provisions', '4'),
         'container_discord_webhook_url': ContainerConfig.get('container_discord_webhook_url', ''),
         'cheat_autoban': ContainerConfig.get('cheat_autoban', 'off'),
+        'allow_start_after_solve': ContainerConfig.get('allow_start_after_solve', 'false'),
     }
     
     # Get Docker status
@@ -497,7 +507,10 @@ def api_instances():
                 'created_at': instance.created_at.isoformat(),
                 'expires_at': instance.expires_at.isoformat(),
                 'stopped_at': instance.stopped_at.isoformat() if instance.stopped_at else None,
-                'renewal_count': instance.renewal_count
+                'renewal_count': instance.renewal_count,
+                # Effective limits (the challenge's own, else the global settings)
+                'max_renewals': challenge.get_max_renewals() if challenge else None,
+                'timeout_minutes': challenge.get_timeout_minutes() if challenge else None,
             })
         
         return jsonify({'instances': result})
@@ -1061,6 +1074,8 @@ def test_challenge(challenge_id):
             # Same object players get, incl. the labelled endpoints
             'connection': serialize_connection(instance),
             'expires_at': instance.expires_at.isoformat() if instance.expires_at else None,
+            'timeout_minutes': instance.challenge.get_timeout_minutes() if instance.challenge else None,
+            'max_renewals': instance.challenge.get_max_renewals() if instance.challenge else None,
             'flag': flag,
             'logs': logs
         })
@@ -1089,49 +1104,68 @@ def import_challenges_page():
 def download_template():
     """Download CSV template for importing challenges (Admin -> Containers -> Import)"""
     try:
-        import csv
-        import io
-        from flask import make_response
-
-        headers = [
-            'name', 'category', 'description', 'image', 'port_spec', 'ssh_username',
-            'command', 'connection_type', 'connection_info',
-            'capabilities', 'drop_all_caps', 'no_new_privileges',
-            'memory_limit', 'cpu_limit',
-            'flag_pattern', 'scoring_type', 'value',
-            'initial', 'decay', 'minimum', 'decay_function', 'state'
-        ]
-        base = {h: '' for h in headers}
-        base.update({'drop_all_caps': 'true', 'no_new_privileges': 'true', 'state': 'visible'})
-        examples = [
-            dict(base, name='Web Challenge Example', category='Web', description='Find the flag',
-                 image='nginx:latest', port_spec='web:80:http', connection_type='http',
-                 connection_info='Access via browser', flag_pattern='CTF{static_flag}',
-                 scoring_type='standard', value='100'),
-            dict(base, name='SSH Challenge Example', category='Pwn', description='SSH and find flag',
-                 image='ubuntu:20.04', port_spec='ssh:22:ssh', ssh_username='ctf',
-                 command='/usr/sbin/sshd -D', connection_type='ssh', connection_info='password: ctf',
-                 capabilities='CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE',
-                 memory_limit='1g', cpu_limit='1.0', flag_pattern='CTF{<ran_16>}',
-                 scoring_type='dynamic', initial='500', decay='20', minimum='100',
-                 decay_function='logarithmic'),
-            dict(base, name='Web Terminal Example', category='Linux',
-                 description='Browser terminal, SSH and a web app in one instance',
-                 image='example/multi:latest', port_spec='terminal:7681:http, ssh:22:ssh, web:80:http',
-                 ssh_username='student', connection_type='http', connection_info='password: student',
-                 capabilities='CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE,NET_BIND_SERVICE',
-                 flag_pattern='CTF{<ran_16>}', scoring_type='standard', value='200'),
-        ]
-
-        output = io.StringIO()
-        writer = csv.DictWriter(output, fieldnames=headers, lineterminator='\n')
-        writer.writeheader()
-        writer.writerows(examples)
-
-        response = make_response(output.getvalue())
-        response.headers['Content-Type'] = 'text/csv'
-        response.headers['Content-Disposition'] = 'attachment; filename=container_challenges_template.csv'
-        return response
-
+        from ..utils.csv_io import HEADERS, template_rows
+        return _csv_response(HEADERS, template_rows(), 'container_challenges_template.csv')
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+@admin_bp.route('/export-challenges')
+@admins_only
+def export_challenges():
+    """
+    Every container challenge as CSV, in the import format: the file can be
+    imported again (on this or another CTFd) as it is.
+    """
+    try:
+        from ..utils.csv_io import HEADERS, export_row
+        from ..utils.flag_pattern import build_flag_pattern
+        from ..utils.ports import PortSpecError, format_port_spec
+
+        rows = []
+        for c in ContainerChallenge.query.order_by(ContainerChallenge.id).all():
+            port_spec = c.port_spec
+            if not port_spec and not c.is_compose():
+                try:  # legacy challenge: labelled form of its numbers-only ports
+                    port_spec = format_port_spec(c.get_endpoints())
+                except PortSpecError:
+                    port_spec = c.internal_ports or str(c.internal_port or '')
+            try:
+                flag_pattern = build_flag_pattern(c.flag_mode, c.flag_prefix, c.flag_suffix,
+                                                  c.random_flag_length)
+            except Exception:
+                flag_pattern = f"{c.flag_prefix or ''}{c.flag_suffix or ''}"
+            rows.append(export_row({
+                'name': c.name, 'category': c.category, 'description': c.description,
+                'image': c.image, 'port_spec': port_spec, 'ssh_username': c.ssh_username,
+                'command': c.command, 'connection_type': c.container_connection_type,
+                'connection_info': c.container_connection_info,
+                'capabilities': c.capabilities, 'drop_all_caps': c.drop_all_caps,
+                'no_new_privileges': c.no_new_privileges,
+                'memory_limit': c.memory_limit, 'cpu_limit': c.cpu_limit, 'pids_limit': c.pids_limit,
+                'timeout_minutes': c.timeout_minutes, 'max_renewals': c.max_renewals,
+                'read_only_rootfs': c.read_only_rootfs, 'tmpfs': c.tmpfs,
+                'flag_pattern': flag_pattern, 'value': c.value,
+                'initial': c.container_initial, 'decay': c.container_decay,
+                'minimum': c.container_minimum, 'decay_function': c.decay_function,
+                'state': c.state, 'compose_yaml': c.compose_yaml,
+            }))
+        return _csv_response(HEADERS, rows, 'container_challenges.csv')
+    except Exception as e:
+        logger.error(f"Challenge export failed: {e}", exc_info=True)
+        return jsonify({'error': str(e)}), 500
+
+
+def _csv_response(headers, rows, filename):
+    import csv
+    import io
+    from flask import make_response
+
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=headers, lineterminator='\n')
+    writer.writeheader()
+    writer.writerows(rows)
+    response = make_response(output.getvalue())
+    response.headers['Content-Type'] = 'text/csv'
+    response.headers['Content-Disposition'] = f'attachment; filename={filename}'
+    return response

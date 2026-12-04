@@ -29,3 +29,19 @@ def is_playable(state, requirements, solved_ids, existing_ids, admin=False) -> b
     if state != 'visible':
         return False
     return prerequisites_met(requirements, solved_ids, existing_ids)
+
+
+def start_allowed_after_solve(setting) -> bool:
+    """The ``allow_start_after_solve`` setting ("true"/"false", default off)."""
+    return str(setting or '').strip().lower() in ('true', '1', 'yes', 'on')
+
+
+def may_start(already_solved: bool, allow_after_solve_setting) -> bool:
+    """
+    Whether an account may start (or restart) an instance of a challenge.
+    By default a solved challenge cannot be started again; with
+    ``allow_start_after_solve`` on, players may replay it. CTFd never awards
+    a challenge twice, and the plugin's flag checks treat a replay as
+    described in utils/flag_check.py.
+    """
+    return not already_solved or start_allowed_after_solve(allow_after_solve_setting)

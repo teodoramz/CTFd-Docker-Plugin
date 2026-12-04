@@ -15,6 +15,7 @@ service publishes several).
 import re
 import yaml
 
+from .caps import CapabilityError, validate_caps
 from .ports import PortSpecError, parse_entry, resolve_endpoints
 
 MAX_SERVICES = 5
@@ -130,7 +131,10 @@ def parse_compose(yaml_text: str) -> list:
         cap_add = svc.get('cap_add') or []
         if not isinstance(cap_add, list):
             raise ComposeValidationError(f"Service '{name}': cap_add must be a list")
-        cap_add = [str(c).strip().upper() for c in cap_add if str(c).strip()]
+        try:
+            cap_add = validate_caps(cap_add)
+        except CapabilityError as e:
+            raise ComposeValidationError(f"Service '{name}': {e}")
 
         depends = svc.get('depends_on') or []
         if isinstance(depends, dict):

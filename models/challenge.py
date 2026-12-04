@@ -78,40 +78,56 @@ class ContainerChallenge(Challenges):
     cpu_limit = db.Column(db.Float, nullable=True)
     pids_limit = db.Column(db.Integer, default=100)
     
-    # Container lifecycle (deprecated - use global config)
-    # Kept for backward compatibility, but values are ignored
+    # Container lifecycle: per-challenge overrides of the global settings
+    # default_timeout / max_renewals. NULL or 0 = use the global value
+    # (utils/lifetime.py).
     timeout_minutes = db.Column(db.Integer, nullable=True)
     max_renewals = db.Column(db.Integer, nullable=True)
-    
+
+    # Read-only root filesystem (NULL on older rows = off) and tmpfs mounts
+    # for the paths the image must write to, canonical "/tmp:size=16m, /run"
+    # (utils/rootfs.py). tmpfs applies with or without read_only_rootfs.
+    read_only_rootfs = db.Column(db.Boolean, default=False)
+    tmpfs = db.Column(db.Text, nullable=True)
+
+    def get_read_only_rootfs(self):
+        return bool(self.read_only_rootfs)
+
+    def get_tmpfs(self):
+        """tmpfs mounts as {path: options} for docker-py ({} when none)"""
+        from ..utils.rootfs import tmpfs_mounts
+        return tmpfs_mounts(self.tmpfs)
+
     def get_timeout_minutes(self):
         """
-        Instance lifetime from the global config. There is no "never
-        expires": values below 1 (older versions documented 0 as infinite,
-        but it made instances expire immediately) fall back to 60.
+        Instance lifetime in minutes: the challenge's own timeout when set,
+        else the global setting. There is no "never expires": values below 1
+        (older versions documented 0 as infinite, but it made instances
+        expire immediately) fall back to the global value, then to 60.
         """
         from ..models.config import ContainerConfig
-        try:
-            minutes = int(ContainerConfig.get('default_timeout', '60'))
-        except (TypeError, ValueError):
-            minutes = 60
-        return minutes if minutes >= 1 else 60
-    
+        from ..utils.lifetime import effective_timeout
+        return effective_timeout(self.timeout_minutes, ContainerConfig.get('default_timeout', '60'))
+
     def get_renew_minutes(self):
         """Minutes one renewal adds (global setting, 1-1440, default 5)"""
         from ..models.config import ContainerConfig
-        try:
-            minutes = int(ContainerConfig.get('renew_extension_minutes', '5'))
-        except (TypeError, ValueError):
-            minutes = 5
-        return minutes if 1 <= minutes <= 1440 else 5
+        from ..utils.lifetime import renew_minutes
+        return renew_minutes(ContainerConfig.get('renew_extension_minutes', '5'))
 
     def get_max_renewals(self):
-        """Get max renewals from global config"""
+        """Renewals allowed: the challenge's own value when set, else the global setting"""
         from ..models.config import ContainerConfig
-        try:
-            return max(0, int(ContainerConfig.get('max_renewals', '3')))
-        except (TypeError, ValueError):
-            return 3
+        from ..utils.lifetime import effective_max_renewals
+        return effective_max_renewals(self.max_renewals, ContainerConfig.get('max_renewals', '3'))
+
+    def get_lifetime_summary(self):
+        """Effective lifetime/renewals and whether each comes from the challenge or the global setting"""
+        from ..models.config import ContainerConfig
+        from ..utils.lifetime import lifetime_summary
+        return lifetime_summary(self.timeout_minutes, self.max_renewals,
+                                ContainerConfig.get('default_timeout', '60'),
+                                ContainerConfig.get('max_renewals', '3'))
     
     def get_memory_limit(self):
         """Get memory limit: per-challenge override, else global config"""

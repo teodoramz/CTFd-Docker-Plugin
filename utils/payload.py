@@ -12,8 +12,8 @@ ADMIN_ONLY_FIELDS = frozenset({
     'image', 'internal_port', 'internal_ports', 'port_spec', 'ssh_username',
     'command', 'compose_yaml', 'connection_type',
     'capabilities', 'drop_all_caps', 'no_new_privileges',
-    'pids_limit', 'memory_limit', 'cpu_limit',
-    'timeout_minutes', 'max_renewals',
+    'pids_limit', 'memory_limit', 'cpu_limit', 'read_only_rootfs', 'tmpfs',
+    'timeout_minutes', 'max_renewals', 'effective_timeout_minutes', 'effective_max_renewals',
     'flag_mode', 'flag_prefix', 'flag_suffix', 'random_flag_length',
 })
 

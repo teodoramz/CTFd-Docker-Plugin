@@ -15,6 +15,7 @@ from ..models.instance import ContainerInstance
 from ..models.challenge import ContainerChallenge
 from ..utils.access import is_playable
 from ..utils.errors import ChallengeLocked, ChallengeUnavailable, ContainerError
+from ..utils.lifetime import renewals_left
 from ..utils.ports import connection_payload, endpoints_from_ports_map
 
 import logging
@@ -73,6 +74,22 @@ def serialize_connection(instance):
             endpoints = None
     return connection_payload(instance.connection_host, instance.connection_port,
                               instance.connection_ports, info, endpoints)
+
+
+def lifetime_fields(instance, challenge):
+    """
+    Expiry and renewal fields every player route returns. The limits are the
+    challenge's own when set, else the global settings (utils/lifetime.py).
+    """
+    max_renewals = challenge.get_max_renewals() if challenge else None
+    return {
+        'expires_at': int(instance.expires_at.timestamp() * 1000),
+        'renewal_count': instance.renewal_count,
+        'max_renewals': max_renewals,
+        'renewals_left': renewals_left(instance.renewal_count, max_renewals) if challenge else None,
+        'renew_minutes': challenge.get_renew_minutes() if challenge else None,
+        'timeout_minutes': challenge.get_timeout_minutes() if challenge else None,
+    }
 
 
 def load_playable_challenge(challenge_id, account_id):
@@ -189,10 +206,7 @@ def request_container():
                 'status': 'existing',
                 'instance_uuid': existing.uuid,
                 'connection': serialize_connection(existing),
-                'expires_at': int(existing.expires_at.timestamp() * 1000),
-                'renewal_count': existing.renewal_count,
-                'max_renewals': challenge.get_max_renewals(),
-                'renew_minutes': challenge.get_renew_minutes()
+                **lifetime_fields(existing, challenge),
             })
         
         # Create new instance
@@ -206,10 +220,7 @@ def request_container():
             'status': 'created',
             'instance_uuid': instance.uuid,
             'connection': serialize_connection(instance),
-            'expires_at': int(instance.expires_at.timestamp() * 1000),
-            'renewal_count': instance.renewal_count,
-            'max_renewals': challenge.get_max_renewals(),
-            'renew_minutes': challenge.get_renew_minutes()
+            **lifetime_fields(instance, challenge),
         })
         
     except Exception as e:
@@ -289,10 +300,7 @@ def get_container_info(challenge_id):
             'status': instance.status,
             'instance_uuid': instance.uuid,
             'connection': serialize_connection(instance),
-            'expires_at': int(instance.expires_at.timestamp() * 1000),
-            'renewal_count': instance.renewal_count,
-            'max_renewals': instance.challenge.get_max_renewals() if instance.challenge else None,
-            'renew_minutes': instance.challenge.get_renew_minutes() if instance.challenge else None
+            **lifetime_fields(instance, instance.challenge),
         })
         
     except Exception as e:
@@ -347,8 +355,7 @@ def renew_container():
         
         return jsonify({
             'success': True,
-            'expires_at': int(instance.expires_at.timestamp() * 1000),
-            'renewal_count': instance.renewal_count
+            **lifetime_fields(instance, challenge),
         })
         
     except Exception as e:
@@ -428,7 +435,10 @@ def restart_container():
             "connection": {...},
             "expires_at": 1700000000000,
             "renewal_count": 0,
-            "max_renewals": 3
+            "max_renewals": 3,
+            "renewals_left": 3,
+            "renew_minutes": 5,
+            "timeout_minutes": 45
         }
     """
     try:
@@ -474,10 +484,7 @@ def restart_container():
             'status': 'restarted',
             'instance_uuid': instance.uuid,
             'connection': serialize_connection(instance),
-            'expires_at': int(instance.expires_at.timestamp() * 1000),
-            'renewal_count': instance.renewal_count,
-            'max_renewals': challenge.get_max_renewals(),
-            'renew_minutes': challenge.get_renew_minutes()
+            **lifetime_fields(instance, challenge),
         })
 
     except Exception as e:

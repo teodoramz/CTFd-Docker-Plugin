@@ -51,6 +51,7 @@ FIELDS = {
                                   lambda x, f: str(v.validate_int(x, f, 1, 1000))),
     'container_discord_webhook_url': ('Discord webhook', lambda x, f: v.validate_discord_webhook(x)),
     'cheat_autoban': ('Auto-ban on flag reuse', lambda x, f: validate_policy(x)),
+    'allow_start_after_solve': ('Start after solve', _bool),
 }
 
 #: Sent by the settings form but handled outside the key/value store.

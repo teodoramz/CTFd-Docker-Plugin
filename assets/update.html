@@ -208,6 +208,31 @@
 	</div>
 </div>
 
+<!-- Instance Lifetime -->
+<div class="form-group pt-3 border-top mt-4">
+	<h4>Instance Lifetime (Optional)</h4>
+	<small class="form-text text-muted mb-2">
+		Per-challenge overrides. Leave empty (or 0) to use the global defaults from Settings.
+		Instances already running keep their current expiry.
+	</small>
+	<div class="row">
+		<div class="col-md-6">
+			<label for="timeout_minutes">Lifetime (minutes)</label>
+			<input type="number" min="0" max="10080" class="form-control lifetime-input" name="timeout_minutes"
+				id="timeout_minutes" data-global-key="default_timeout" placeholder="global setting"
+				value="{{ challenge.timeout_minutes or '' }}">
+			<small class="form-text text-muted">How long an instance runs before it expires.</small>
+		</div>
+		<div class="col-md-6">
+			<label for="max_renewals">Max Renewals</label>
+			<input type="number" min="0" max="1000" class="form-control lifetime-input" name="max_renewals"
+				id="max_renewals" data-global-key="max_renewals" placeholder="global setting"
+				value="{{ challenge.max_renewals or '' }}">
+			<small class="form-text text-muted">How many times a player may press "Extend".</small>
+		</div>
+	</div>
+</div>
+
 <!-- Capability Configuration -->
 <div class="form-group pt-3 border-top mt-4">
     <h4>Security & Privileges</h4>
@@ -218,13 +243,33 @@
         <small class="form-text text-muted">Strips all default Docker privileges. Highly recommended.</small>
     </div>
 
-    <div class="form-check mb-4">
+    <div class="form-check mb-2">
         <input class="form-check-input" type="checkbox" id="ui_no_new_privileges" checked>
         <label class="form-check-label font-weight-bold" for="ui_no_new_privileges">Prevent New Privileges (no-new-privileges)</label>
         <small class="form-text text-muted">Prevents binaries from gaining new privileges using SUID bits.</small>
     </div>
 
+    <div class="form-check mb-2">
+        <input class="form-check-input" type="checkbox" id="ui_read_only_rootfs" {{ 'checked' if challenge.read_only_rootfs else '' }}>
+        <label class="form-check-label font-weight-bold" for="ui_read_only_rootfs">Read-only root filesystem</label>
+        <small class="form-text text-muted">Players cannot change the image's files. List the paths the image must write to as tmpfs mounts below.</small>
+    </div>
+
+    <div class="form-group mb-4">
+        <label for="tmpfs">tmpfs Mounts (Optional)</label>
+        <input type="text" class="form-control" name="tmpfs" id="tmpfs" placeholder="/tmp:size=16m, /run"
+            autocomplete="off" spellcheck="false" maxlength="2000" value="{{ challenge.tmpfs or '' }}">
+        <small class="form-text text-muted">
+            Writable in-memory directories, comma separated: <code>path[:options]</code>, e.g.
+            <code>/tmp:size=16m, /run, /var/cache/nginx</code>. Options: <code>size</code>, <code>mode</code>,
+            <code>uid</code>, <code>gid</code>, <code>exec</code>. Their contents count toward the memory limit.
+        </small>
+    </div>
+
     <label class="font-weight-bold mb-2">Grant Specific Capabilities (cap_add)</label>
+    <small class="form-text text-muted mb-2">
+        These are the only capabilities a challenge may add back; any other name is refused when the challenge is saved.
+    </small>
     <div class="capabilities-grid" style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; background: #f8f9fa; padding: 15px; border-radius: 5px;">
         
         <div>
@@ -248,12 +293,14 @@
         <div>
             <strong style="color: #6c757d;">System & Kernel</strong>
             <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="SYS_PTRACE" id="cap_ptrace"><label for="cap_ptrace" title="Required for strace, gdb">SYS_PTRACE</label></div>
+            <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="KILL" id="cap_kill"><label for="cap_kill" title="Send signals to processes of other users">KILL</label></div>
             <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="SYS_ADMIN" id="cap_sadmin"><label class="text-danger font-weight-bold" for="cap_sadmin" title="Effectively root on the host. Highly dangerous.">SYS_ADMIN</label></div>
         </div>
     </div>
     
     <input type="hidden" name="drop_all_caps" id="drop_all_caps_hidden" value="{{ 'true' if challenge.drop_all_caps else 'false' }}">
     <input type="hidden" name="no_new_privileges" id="no_new_privileges_hidden" value="{{ 'true' if challenge.no_new_privileges else 'false' }}">
+    <input type="hidden" name="read_only_rootfs" id="read_only_rootfs_hidden" value="{{ 'true' if challenge.read_only_rootfs else 'false' }}">
     <input type="hidden" name="capabilities" id="capabilities_hidden" value="{{ challenge.capabilities | default('') }}">
 </div>
 

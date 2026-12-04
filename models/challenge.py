@@ -84,6 +84,20 @@ class ContainerChallenge(Challenges):
     timeout_minutes = db.Column(db.Integer, nullable=True)
     max_renewals = db.Column(db.Integer, nullable=True)
 
+    # Read-only root filesystem (NULL on older rows = off) and tmpfs mounts
+    # for the paths the image must write to, canonical "/tmp:size=16m, /run"
+    # (utils/rootfs.py). tmpfs applies with or without read_only_rootfs.
+    read_only_rootfs = db.Column(db.Boolean, default=False)
+    tmpfs = db.Column(db.Text, nullable=True)
+
+    def get_read_only_rootfs(self):
+        return bool(self.read_only_rootfs)
+
+    def get_tmpfs(self):
+        """tmpfs mounts as {path: options} for docker-py ({} when none)"""
+        from ..utils.rootfs import tmpfs_mounts
+        return tmpfs_mounts(self.tmpfs)
+
     def get_timeout_minutes(self):
         """
         Instance lifetime in minutes: the challenge's own timeout when set,

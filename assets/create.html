@@ -216,10 +216,27 @@
         <small class="form-text text-muted">Strips all default Docker privileges. Highly recommended.</small>
     </div>
 
-    <div class="form-check mb-4">
+    <div class="form-check mb-2">
         <input class="form-check-input" type="checkbox" id="ui_no_new_privileges" checked>
         <label class="form-check-label font-weight-bold" for="ui_no_new_privileges">Prevent New Privileges (no-new-privileges)</label>
         <small class="form-text text-muted">Prevents binaries from gaining new privileges using SUID bits.</small>
+    </div>
+
+    <div class="form-check mb-2">
+        <input class="form-check-input" type="checkbox" id="ui_read_only_rootfs">
+        <label class="form-check-label font-weight-bold" for="ui_read_only_rootfs">Read-only root filesystem</label>
+        <small class="form-text text-muted">Players cannot change the image's files. List the paths the image must write to as tmpfs mounts below.</small>
+    </div>
+
+    <div class="form-group mb-4">
+        <label for="tmpfs">tmpfs Mounts (Optional)</label>
+        <input type="text" class="form-control" name="tmpfs" id="tmpfs" placeholder="/tmp:size=16m, /run"
+            autocomplete="off" spellcheck="false" maxlength="2000">
+        <small class="form-text text-muted">
+            Writable in-memory directories, comma separated: <code>path[:options]</code>, e.g.
+            <code>/tmp:size=16m, /run, /var/cache/nginx</code>. Options: <code>size</code>, <code>mode</code>,
+            <code>uid</code>, <code>gid</code>, <code>exec</code>. Their contents count toward the memory limit.
+        </small>
     </div>
 
     <label class="font-weight-bold mb-2">Grant Specific Capabilities (cap_add)</label>
@@ -252,6 +269,7 @@
     
     <input type="hidden" name="drop_all_caps" id="drop_all_caps_hidden" value="true">
     <input type="hidden" name="no_new_privileges" id="no_new_privileges_hidden" value="true">
+    <input type="hidden" name="read_only_rootfs" id="read_only_rootfs_hidden" value="false">
     <input type="hidden" name="capabilities" id="capabilities_hidden" value="">
 </div>
 

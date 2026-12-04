@@ -145,7 +145,7 @@ if (connectType && typeof container_connection_type_selected !== 'undefined') {
 // ============================================================================
 // SECURITY & CAPABILITIES LOGIC
 // ============================================================================
-document.addEventListener('DOMContentLoaded', function () {
+whenReady(function () {
     const dropAllCapsUI = document.getElementById('ui_drop_all_caps');
     const noNewPrivsUI = document.getElementById('ui_no_new_privileges');
     const dropAllCapsHidden = document.getElementById('drop_all_caps_hidden');
@@ -153,30 +153,20 @@ document.addEventListener('DOMContentLoaded', function () {
     const capabilitiesHidden = document.getElementById('capabilities_hidden');
     const capCheckboxes = document.querySelectorAll('.cap-checkbox');
 
-    if (typeof challenge !== 'undefined' && challenge.id) {
-        dropAllCapsUI.checked = challenge.drop_all_caps !== false; 
-        noNewPrivsUI.checked = challenge.no_new_privileges !== false;
-        
-        dropAllCapsHidden.value = dropAllCapsUI.checked ? "true" : "false";
-        noNewPrivsHidden.value = noNewPrivsUI.checked ? "true" : "false";
-
-        if (capabilitiesHidden && capabilitiesHidden.value) {
-            const savedCaps = capabilitiesHidden.value.split(',').map(c => c.trim());
-            capCheckboxes.forEach(cb => {
-                if (savedCaps.includes(cb.value)) cb.checked = true;
-            });
-        }
-    } 
-
-    else {
-        // Pre-fill the ssh defaults for convenience
-        const defaultSshCaps = ['CHOWN', 'SETUID', 'SETGID', 'SYS_CHROOT', 'AUDIT_WRITE'];
+    // This is the edit form: the hidden fields hold the saved values (rendered
+    // by the server), so the checkboxes follow them. Never pre-fill defaults
+    // here: that would overwrite the saved capabilities on every edit.
+    if (dropAllCapsUI && dropAllCapsHidden) {
+        dropAllCapsUI.checked = dropAllCapsHidden.value !== 'false';
+    }
+    if (noNewPrivsUI && noNewPrivsHidden) {
+        noNewPrivsUI.checked = noNewPrivsHidden.value !== 'false';
+    }
+    if (capabilitiesHidden) {
+        const savedCaps = capabilitiesHidden.value.split(',').map(c => c.trim().toUpperCase()).filter(c => c);
         capCheckboxes.forEach(cb => {
-            if (defaultSshCaps.includes(cb.value)) cb.checked = true;
+            cb.checked = savedCaps.includes(cb.value);
         });
-        if (capabilitiesHidden) {
-            capabilitiesHidden.value = defaultSshCaps.join(',');
-        }
     }
 
     if (dropAllCapsUI) {
@@ -188,6 +178,16 @@ document.addEventListener('DOMContentLoaded', function () {
     if (noNewPrivsUI) {
         noNewPrivsUI.addEventListener('change', (e) => { 
             noNewPrivsHidden.value = e.target.checked ? "true" : "false"; 
+        });
+    }
+
+    // Read-only root filesystem: the hidden field is what the form submits
+    const readOnlyUI = document.getElementById('ui_read_only_rootfs');
+    const readOnlyHidden = document.getElementById('read_only_rootfs_hidden');
+    if (readOnlyUI && readOnlyHidden) {
+        readOnlyUI.checked = readOnlyHidden.value === 'true';
+        readOnlyUI.addEventListener('change', (e) => {
+            readOnlyHidden.value = e.target.checked ? "true" : "false";
         });
     }
 
@@ -232,4 +232,15 @@ function loadLifetimeDefaults() {
         });
     })
     .catch(() => { /* keep the generic placeholder */ });
+}
+
+// Run fn once the DOM is ready, also when this script is loaded after the
+// page (the admin "create challenge" page fetches it with $.getScript, after
+// DOMContentLoaded has already fired)
+function whenReady(fn) {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', fn);
+    } else {
+        fn();
+    }
 }

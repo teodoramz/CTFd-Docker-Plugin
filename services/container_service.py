@@ -410,6 +410,10 @@ class ContainerService:
                     if getattr(challenge, 'no_new_privileges', True):
                         security_options.append('no-new-privileges:true')
 
+                    # Read-only root filesystem + tmpfs (validated when saved;
+                    # a bad stored value fails here without retrying)
+                    read_only, tmpfs = self._rootfs_options(challenge)
+
                     result = self.docker.create_container(
                         image=challenge.image,
                         ports=ports_map,
@@ -424,7 +428,9 @@ class ContainerService:
                         
                         cap_add=cap_list if cap_list else None,
                         cap_drop=['ALL'] if getattr(challenge, 'drop_all_caps', True) else None,
-                        security_opt=security_options if security_options else None
+                        security_opt=security_options if security_options else None,
+                        read_only=read_only,
+                        tmpfs=tmpfs
                     )
                     
                     # Verify the container actually stays up before exposing
@@ -555,6 +561,9 @@ class ContainerService:
         services = parse_compose(challenge.compose_yaml)
         entry = get_entry_service(services)
         endpoints = compose_endpoints(services, challenge.container_connection_type)
+        # Read-only root filesystem and tmpfs apply to every service (checked
+        # before anything is created on the Docker host)
+        read_only, tmpfs = self._rootfs_options(challenge)
 
         network_name = f"ctfd-inst-{instance.uuid[:8]}"
         if not self.docker.create_network(
@@ -613,7 +622,9 @@ class ContainerService:
                     network_aliases=[svc['name']],
                     cap_add=svc['cap_add'] or None,
                     cap_drop=['ALL'] if getattr(challenge, 'drop_all_caps', True) else None,
-                    security_opt=security_options if security_options else None
+                    security_opt=security_options if security_options else None,
+                    read_only=read_only,
+                    tmpfs=tmpfs
                 )
                 container_ids.append(result['container_id'])
                 if svc['name'] == entry['name']:
@@ -680,6 +691,21 @@ class ContainerService:
             }
         )
         db.session.commit()
+
+    @staticmethod
+    def _rootfs_options(challenge):
+        """
+        (read_only, tmpfs dict or None) for create_container. A tmpfs list
+        that does not validate (stored by hand or before validation existed)
+        fails provisioning with the reason instead of starting the container
+        without it.
+        """
+        from ..utils.rootfs import TmpfsError
+        try:
+            tmpfs = challenge.get_tmpfs()
+        except TmpfsError as e:
+            raise NonRetryableProvisionError(f"Invalid tmpfs setting: {e}")
+        return challenge.get_read_only_rootfs(), (tmpfs or None)
 
     def renew_instance(self, instance: ContainerInstance, user_id: int) -> ContainerInstance:
         """

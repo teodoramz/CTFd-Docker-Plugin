@@ -224,7 +224,7 @@ CTFd.plugin.run((_CTFd) => {
 // ============================================================================
 // SECURITY & CAPABILITIES LOGIC
 // ============================================================================
-document.addEventListener('DOMContentLoaded', function () {
+whenReady(function () {
     const dropAllCapsUI = document.getElementById('ui_drop_all_caps');
     const noNewPrivsUI = document.getElementById('ui_no_new_privileges');
     const dropAllCapsHidden = document.getElementById('drop_all_caps_hidden');
@@ -269,6 +269,16 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
+    // Read-only root filesystem: the hidden field is what the form submits
+    const readOnlyUI = document.getElementById('ui_read_only_rootfs');
+    const readOnlyHidden = document.getElementById('read_only_rootfs_hidden');
+    if (readOnlyUI && readOnlyHidden) {
+        readOnlyUI.checked = readOnlyHidden.value === 'true';
+        readOnlyUI.addEventListener('change', (e) => {
+            readOnlyHidden.value = e.target.checked ? "true" : "false";
+        });
+    }
+
     capCheckboxes.forEach(cb => {
         cb.addEventListener('change', function() {
             const selected = Array.from(capCheckboxes).filter(i => i.checked).map(i => i.value);
@@ -310,4 +320,15 @@ function loadLifetimeDefaults() {
         });
     })
     .catch(() => { /* keep the generic placeholder */ });
+}
+
+// Run fn once the DOM is ready, also when this script is loaded after the
+// page (the admin "create challenge" page fetches it with $.getScript, after
+// DOMContentLoaded has already fired)
+function whenReady(fn) {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', fn);
+    } else {
+        fn();
+    }
 }

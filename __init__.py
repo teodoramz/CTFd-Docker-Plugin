@@ -48,6 +48,7 @@ from .routes import user_bp, admin_bp
 from .utils.ports import PortSpecError, challenge_port_fields
 from .utils.flag_pattern import FlagPatternError, flag_fields
 from .utils.lifetime import clean_lifetime_fields
+from .utils.rootfs import clean_rootfs_fields
 from .routes.user import set_services as set_user_services
 from .routes.admin import set_services as set_admin_services
 
@@ -134,6 +135,12 @@ class ContainerChallengeType(BaseChallenge):
         # Lifetime overrides: empty/0 = global setting
         try:
             mapped_data.update(clean_lifetime_fields(mapped_data))
+        except ValueError as e:
+            raise ChallengeCreateException(str(e))
+
+        # Read-only root filesystem and tmpfs mounts
+        try:
+            mapped_data.update(clean_rootfs_fields(mapped_data))
         except ValueError as e:
             raise ChallengeCreateException(str(e))
 
@@ -246,6 +253,8 @@ class ContainerChallengeType(BaseChallenge):
             "drop_all_caps": challenge.drop_all_caps,
             "no_new_privileges": challenge.no_new_privileges,
             "pids_limit": challenge.pids_limit,
+            "read_only_rootfs": bool(challenge.read_only_rootfs),
+            "tmpfs": challenge.tmpfs or "",
             # Per-challenge resource overrides (empty = global config)
             "memory_limit": challenge.memory_limit,
             "cpu_limit": challenge.cpu_limit,
@@ -299,6 +308,15 @@ class ContainerChallengeType(BaseChallenge):
         except ValueError as e:
             raise ChallengeUpdateException(str(e))
         for key, value in lifetime.items():
+            data.pop(key, None)
+            setattr(challenge, key, value)
+
+        # Read-only root filesystem and tmpfs (empty tmpfs clears the list)
+        try:
+            rootfs = clean_rootfs_fields(data)
+        except ValueError as e:
+            raise ChallengeUpdateException(str(e))
+        for key, value in rootfs.items():
             data.pop(key, None)
             setattr(challenge, key, value)
 
@@ -763,6 +781,9 @@ def _ensure_schema():
             # an older fork without them still gets them
             'timeout_minutes': 'INTEGER',
             'max_renewals': 'INTEGER',
+            # NULL on existing rows reads as "off"
+            'read_only_rootfs': 'BOOLEAN',
+            'tmpfs': 'TEXT',
         },
         ContainerInstance.__table__.name: {'container_ids': 'JSON'},
     }

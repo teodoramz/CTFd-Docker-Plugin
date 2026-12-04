@@ -13,7 +13,7 @@ ADMIN_ONLY_FIELDS = frozenset({
     'command', 'compose_yaml', 'connection_type',
     'capabilities', 'drop_all_caps', 'no_new_privileges',
     'pids_limit', 'memory_limit', 'cpu_limit',
-    'timeout_minutes', 'max_renewals',
+    'timeout_minutes', 'max_renewals', 'effective_timeout_minutes', 'effective_max_renewals',
     'flag_mode', 'flag_prefix', 'flag_suffix', 'random_flag_length',
 })
 

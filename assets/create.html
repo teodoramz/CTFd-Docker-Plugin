@@ -184,6 +184,28 @@
 	</div>
 </div>
 
+<!-- Instance Lifetime -->
+<div class="form-group pt-3 border-top mt-4">
+	<h4>Instance Lifetime (Optional)</h4>
+	<small class="form-text text-muted mb-2">
+		Per-challenge overrides. Leave empty (or 0) to use the global defaults from Settings.
+	</small>
+	<div class="row">
+		<div class="col-md-6">
+			<label for="timeout_minutes">Lifetime (minutes)</label>
+			<input type="number" min="0" max="10080" class="form-control lifetime-input" name="timeout_minutes"
+				id="timeout_minutes" data-global-key="default_timeout" placeholder="global setting">
+			<small class="form-text text-muted">How long an instance runs before it expires.</small>
+		</div>
+		<div class="col-md-6">
+			<label for="max_renewals">Max Renewals</label>
+			<input type="number" min="0" max="1000" class="form-control lifetime-input" name="max_renewals"
+				id="max_renewals" data-global-key="max_renewals" placeholder="global setting">
+			<small class="form-text text-muted">How many times a player may press "Extend".</small>
+		</div>
+	</div>
+</div>
+
 <!-- Capability Configuration -->
 <div class="form-group pt-3 border-top mt-4">
     <h4>Security & Privileges</h4>

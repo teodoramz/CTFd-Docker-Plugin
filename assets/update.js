@@ -98,6 +98,8 @@ document.getElementById('scoring_type').addEventListener('change', function() {
     }
 });
 
+loadLifetimeDefaults();
+
 // Load Docker images
 var containerImage = document.getElementById("container-image");
 var containerImageDefault = document.getElementById("container-image-default");
@@ -208,4 +210,26 @@ function setFlagPreview(preview, label, example, note) {
     code.textContent = example;
     preview.appendChild(code);
     preview.appendChild(document.createTextNode(' (' + note + ')'));
+}
+
+// Lifetime fields: show the global value the challenge falls back to when
+// the field is left empty (Admin > Containers > Settings)
+function loadLifetimeDefaults() {
+    const inputs = document.querySelectorAll('.lifetime-input[data-global-key]');
+    if (!inputs.length) return;
+    fetch("/admin/containers/api/config", {
+        method: "GET",
+        headers: { "Accept": "application/json", "CSRF-Token": init.csrfNonce }
+    })
+    .then(response => response.ok ? response.json() : Promise.reject(response.status))
+    .then(data => {
+        const config = (data && data.config) || {};
+        inputs.forEach(input => {
+            const value = config[input.dataset.globalKey];
+            if (value !== undefined && value !== null && value !== '') {
+                input.placeholder = 'global: ' + value;
+            }
+        });
+    })
+    .catch(() => { /* keep the generic placeholder */ });
 }

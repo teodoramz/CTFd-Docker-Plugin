@@ -341,6 +341,14 @@
 								data-ts="{{ instance.created_at.timestamp() }}">-</span></span>
 						<span class="text-muted mt-1"><i class="fas fa-hourglass-end mr-1 opacity-50"></i> <span
 								class="timestamp" data-ts="{{ instance.expires_at.timestamp() }}">-</span></span>
+						{% set lt = lifetimes.get(instance.challenge_id) if lifetimes else None %}
+						{% if lt %}
+						<span class="text-muted mt-1"
+							title="Lifetime {{ lt.timeout_minutes }} min ({{ lt.timeout_source }} setting), renewal limit from the {{ lt.max_renewals_source }} setting">
+							<i class="fas fa-redo mr-1 opacity-50"></i> {{ instance.renewal_count or 0 }}/{{ lt.max_renewals }} renewals,
+							{{ lt.timeout_minutes }} min{% if lt.timeout_source == 'challenge' %} (challenge){% endif %}
+						</span>
+						{% endif %}
 					</div>
 				</td>
 				<td class="text-center">
@@ -602,6 +610,9 @@
 					'<dt class="col-sm-2">Connection</dt><dd class="col-sm-10">' + connText + '</dd>' +
 					'<dt class="col-sm-2">Flag</dt><dd class="col-sm-10"><code>' + escapeHtml(data.flag || 'N/A') + '</code></dd>' +
 					'<dt class="col-sm-2">Expires</dt><dd class="col-sm-10">' + expiresText + '</dd>' +
+					'<dt class="col-sm-2">Lifetime</dt><dd class="col-sm-10">' +
+					escapeHtml(data.timeout_minutes == null ? '-' : data.timeout_minutes + ' min') + ', ' +
+					escapeHtml(data.max_renewals == null ? '-' : data.max_renewals + ' renewal(s)') + '</dd>' +
 					'</dl>' +
 					'<div class="small font-weight-bold text-muted">FIRST LOG LINES</div>' +
 					'<pre class="bg-light border rounded p-2 mb-2 small" style="max-height: 150px; overflow-y: auto;">' +

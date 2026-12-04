@@ -221,6 +221,7 @@ class ContainerChallengeType(BaseChallenge):
         from .utils.payload import challenge_payload
 
         base = super().read(challenge)
+        lifetime = challenge.get_lifetime_summary()
         container = {
             "image": challenge.image,
             "internal_port": challenge.internal_port,
@@ -231,8 +232,11 @@ class ContainerChallengeType(BaseChallenge):
             "compose_yaml": challenge.compose_yaml,
             "connection_type": challenge.container_connection_type,
             "connection_info": challenge.container_connection_info,
+            # Stored overrides (None = global setting) and what applies now
             "timeout_minutes": challenge.timeout_minutes,
             "max_renewals": challenge.max_renewals,
+            "effective_timeout_minutes": lifetime["timeout_minutes"],
+            "effective_max_renewals": lifetime["max_renewals"],
             "flag_mode": challenge.flag_mode,
             "flag_prefix": challenge.flag_prefix,
             "flag_suffix": challenge.flag_suffix,

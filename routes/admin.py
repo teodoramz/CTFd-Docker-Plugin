@@ -130,6 +130,14 @@ def dashboard():
     
     # Get all challenges for the filter dropdown
     all_challenges = ContainerChallenge.query.all()
+
+    # Effective lifetime/renewals per challenge (own value or global setting),
+    # read once for the table instead of once per row
+    from ..utils.lifetime import lifetime_summary
+    global_timeout = ContainerConfig.get('default_timeout', '60')
+    global_renewals = ContainerConfig.get('max_renewals', '3')
+    lifetimes = {c.id: lifetime_summary(c.timeout_minutes, c.max_renewals, global_timeout, global_renewals)
+                 for c in all_challenges}
     
     # Get stats
     total_count = ContainerInstance.query.count()
@@ -176,6 +184,7 @@ def dashboard():
     return render_template('container_dashboard.html',
                          instances=instances,
                          all_challenges=all_challenges,
+                         lifetimes=lifetimes,
                          running_count=running_count,
                          total_count=total_count,
                          health=health,
@@ -497,7 +506,10 @@ def api_instances():
                 'created_at': instance.created_at.isoformat(),
                 'expires_at': instance.expires_at.isoformat(),
                 'stopped_at': instance.stopped_at.isoformat() if instance.stopped_at else None,
-                'renewal_count': instance.renewal_count
+                'renewal_count': instance.renewal_count,
+                # Effective limits (the challenge's own, else the global settings)
+                'max_renewals': challenge.get_max_renewals() if challenge else None,
+                'timeout_minutes': challenge.get_timeout_minutes() if challenge else None,
             })
         
         return jsonify({'instances': result})
@@ -1061,6 +1073,8 @@ def test_challenge(challenge_id):
             # Same object players get, incl. the labelled endpoints
             'connection': serialize_connection(instance),
             'expires_at': instance.expires_at.isoformat() if instance.expires_at else None,
+            'timeout_minutes': instance.challenge.get_timeout_minutes() if instance.challenge else None,
+            'max_renewals': instance.challenge.get_max_renewals() if instance.challenge else None,
             'flag': flag,
             'logs': logs
         })

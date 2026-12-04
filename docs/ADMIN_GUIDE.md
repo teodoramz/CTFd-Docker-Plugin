@@ -10,8 +10,8 @@ Operating the plugin before and during a CTF. For installation see the
 |---------|---------|---------|
 | Docker Connection Type | `local` (socket mount) or `ssh` (remote host; the plugin writes the key, `known_hosts` and an SSH config alias for you) | local |
 | Connection Hostname | Host/IP shown to players in connection info. **Must be a different domain/IP than CTFd itself** — see the cookie-theft warning in the README | localhost |
-| Container Expiration | Instance lifetime in minutes | 60 |
-| Default Max Renewals | How many extensions a player gets | 3 |
+| Container Expiration | Instance lifetime in minutes; a challenge's own **Instance lifetime** wins | 60 |
+| Default Max Renewals | How many extensions a player gets; a challenge's own **Max renewals** wins | 3 |
 | Renewal Length | Minutes one "Extend" adds (1–1440) | 5 |
 | Port Range | Host ports allocated to instances | 30000–31000 |
 | Max Concurrent Containers (per User/Team) | Per-account instance cap; the error message tells players which challenges hold their slots | 3 |
@@ -20,6 +20,7 @@ Operating the plugin before and during a CTF. For installation see the
 | Subdomain routing | Traefik-based subdomains for the http endpoints of a challenge (ssh/tcp/https endpoints keep host ports) — see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md) | off |
 | Discord Webhook | Receives cheat alerts, provisioning errors and infrastructure alerts; test buttons included. Must be an `https://discord.com/api/webhooks/...` URL | empty |
 | Auto-ban on Flag Reuse | `off`, `submitter` or `both` — see Cheat Log below | off |
+| Allow starting a challenge again after it is solved | Lets a team replay a solved challenge — see [Replays after a solve](#replays-after-a-solve) | off |
 
 Settings apply immediately (no restart), except the Docker connection which
 reconnects on save. Every value is validated before anything is stored:
@@ -94,13 +95,18 @@ Bulk alternative: `docker pull` directly on the Docker host.
 - **Emergency Stop**: immediately stops *all* running containers (rows are
   kept as `stopped`). Use when the Docker host is melting.
 - **Cleanup solved**: deletes all `solved` rows.
+- The **Time** column shows the instance's renewals as `used/limit` and the
+  lifetime in minutes, marked `(challenge)` when the challenge overrides the
+  global setting.
 
 ### Testing a challenge (dry run)
 
 The **Test a challenge** card provisions an instance under *your* admin
 account and shows the connection info, the **generated flag** and the first
-log lines. A container that dies on startup makes the test fail with the
-reason (capabilities, bad command, …). The instance is a normal one — stop it
+log lines, plus the lifetime and renewal limit the instance got. A
+container that dies on startup makes the test fail with the reason
+(capabilities, bad command, a read-only root filesystem without the tmpfs
+mount the image writes to, …). The instance is a normal one — stop it
 from the table below. Page auto-refresh pauses while a result is displayed.
 
 Run a dry run for every challenge before doors open.
@@ -119,6 +125,10 @@ Event types:
 | `instance_stopped_<reason>` | Stop with reason: `manual`, `expired`, `solved`, `restart`, `died` (container vanished), `stale` (stuck-state recovery), `admin`, `admin_delete`, `admin_bulk_delete`, `emergency_stop` |
 | `flag_submitted_correct` | Correct solve |
 | `flag_reuse_detected` | **Cheat**: someone submitted another account's flag |
+| `flag_of_other_account_after_solve` | A team that already solved the challenge submitted another account's flag (warning, not a cheat — see below) |
+
+`instance_created` details include the instance's `timeout_minutes` and
+`max_renewals`.
 
 ## Cheat Log — `Admin → Containers → Cheat Logs`
 
@@ -134,6 +144,26 @@ What else happens depends on **Auto-ban on Flag Reuse** in Settings:
 | `off` (default) | Nothing else; review the log and ban via CTFd's admin if warranted |
 | `submitter` | The submitting account is banned (in team mode: the team and all its members) |
 | `both` | Submitter and flag owner are banned, as in earlier versions |
+
+## Replays after a solve
+
+By default a team cannot start an instance of a challenge it has solved
+(HTTP 409 "Challenge already solved"). With **Allow starting a challenge
+again after it is solved** on, it can, and the flag checks stay sound:
+
+- CTFd never records a second solve or awards points again; the replay
+  instance's flag is answered "Correct! but you already solved this" and
+  stops the replay instance like a first solve would.
+- An older flag of the same team is answered "already solved" and no longer
+  stops the running replay instance.
+- A solved team that submits **another** account's flag gets "Incorrect" and
+  an audit entry `flag_of_other_account_after_solve` (severity warning) — no
+  cheat log entry, no Discord alert, no auto-ban: the team gains nothing from
+  it. This applies whether the setting is on or off.
+- Another team submitting a replay instance's flag is flag sharing as usual
+  (cheat log, alert, auto-ban policy).
+
+Turning the setting off again does not stop running replay instances.
 
 ## Notifications
 
@@ -172,7 +202,8 @@ treated as belonging to the local deployment.
 | Symptom | Likely cause / fix |
 |---------|--------------------|
 | "Docker image … is not available on the Docker host" | Pull the image (Settings → Pull Docker Image); tags are required |
-| "Container failed to start: … last logs: …" | The image can't run with the challenge's hardening — usually missing capabilities (e.g. nginx needs `CHOWN,SETUID,SETGID,NET_BIND_SERVICE`) or a bad command. The dry run shows the same diagnostics |
+| "Container failed to start: … last logs: …" | The image can't run with the challenge's hardening — usually missing capabilities (e.g. nginx needs `CHOWN,SETUID,SETGID,NET_BIND_SERVICE`), a bad command, or `Read-only file system` with a read-only root filesystem (add the directory to the tmpfs mounts). The dry run shows the same diagnostics |
+| "Capabilities: not allowed: …" when saving or importing | The challenge asks for a capability outside the allowed list or a misspelt one; the message lists the allowed set — see [CHALLENGE_AUTHORING.md](CHALLENGE_AUTHORING.md#security--capabilities) |
 | "The platform is starting many containers right now" | Global provision throttle engaged — expected under load; raise *Max Simultaneous Provisions* if the Docker host has headroom |
 | "You have reached the maximum number of concurrent containers" | Player hit the per-account cap; the message names the blocking challenges |
 | Players report dead connection info | Should self-heal ≤1 min (reconcile) or on modal reopen; if persistent, check `GET /admin/containers/api/docker/health` |

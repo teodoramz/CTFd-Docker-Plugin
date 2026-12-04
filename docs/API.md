@@ -46,10 +46,14 @@ throttle).
   },
   "expires_at": 1784184569000,          // ms epoch
   "renewal_count": 0,
-  "max_renewals": 3,
-  "renew_minutes": 5
+  "max_renewals": 3,                    // the challenge's own value, else the global one
+  "renewals_left": 3,
+  "renew_minutes": 5,
+  "timeout_minutes": 60                 // lifetime of a new instance (challenge, else global)
 }
 ```
+
+`/info`, `/renew` and `/restart` return the same lifetime fields.
 
 `endpoints` entries: `label` (underscores shown as spaces), `protocol`
 (`http`, `https`, `ssh`, `tcp`), `host`, `port`, and `url` for http/https or
@@ -64,7 +68,7 @@ Errors (JSON `{"error": "…"}`, the message is meant for the player):
 |--------|------|
 | 404 | Unknown, hidden or not-yet-visible challenge (also for `/restart`, `/renew`, `/info`) |
 | 403 | Prerequisites of the challenge not solved; concurrent-container limit reached (the message names the blocking challenges) |
-| 409 | Challenge already solved; renewal limit reached |
+| 409 | Challenge already solved (unless *Allow starting a challenge again after it is solved* is on); renewal limit reached (`"Maximum renewals (1) reached"`) |
 | 429 | Another start for the same account is in progress; rate limit |
 | 503 | Docker host unreachable ("The challenge server cannot be reached right now"); global provisioning throttle saturated |
 | 400 | Other expected failures (e.g. image missing on the Docker host) |
@@ -79,8 +83,11 @@ plus `"status": "running" | "provisioning"`.
 Rate limit: 10/min. Body: `{"challenge_id": <int>}`
 
 Adds the configured renewal length (setting `renew_extension_minutes`,
-default 5 minutes) **on top of the remaining time**, up to `max_renewals`.
-Returns `{"success": true, "expires_at": <ms>, "renewal_count": <int>}`.
+default 5 minutes) **on top of the remaining time**, up to `max_renewals`
+(the challenge's own value, else the global setting). Returns
+`{"success": true, "expires_at": <ms>, "renewal_count": <int>,
+"renewals_left": <int>, "max_renewals": <int>, "renew_minutes": <int>,
+"timeout_minutes": <int>}`; 409 once no renewal is left.
 
 ### `POST /stop` — terminate the instance
 Rate limit: 10/min. Body: `{"challenge_id": <int>}`
@@ -116,7 +123,7 @@ All endpoints require an admin session (`@admins_only`).
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /api/instances` | List instances. Query: `status`, `challenge_id`, `account_id`, `limit` (≤500). Returns `{"instances": [...]}`; each has `ports` and `endpoints` (same shape as the player API) |
+| `GET /api/instances` | List instances. Query: `status`, `challenge_id`, `account_id`, `limit` (≤500). Returns `{"instances": [...]}`; each has `ports` and `endpoints` (same shape as the player API), `renewal_count`, and the challenge's effective `max_renewals` and `timeout_minutes` |
 | `POST /api/instances/<id>/stop` | Stop one instance |
 | `DELETE /api/instances/<id>` | Stop (if running) and delete the DB row |
 | `GET /api/instances/<id>/logs` | Last 500 container log lines: `{"logs": "…"}` |
@@ -137,6 +144,8 @@ admin's own account and returns:
   "instance_uuid": "…",
   "connection": {"endpoints": [ … ], "host": "…", "port": 30001, "ports": {…}},
   "expires_at": "2026-07-16T08:00:00",
+  "timeout_minutes": 60,     // effective lifetime and renewal limit
+  "max_renewals": 3,
   "flag": "CTF{…}",          // decrypted - admin only
   "logs": "first 20 log lines"
 }
@@ -174,6 +183,7 @@ Returns `500` with a diagnostic when the container dies right after start.
 | Endpoint | Description |
 |----------|-------------|
 | `GET /download-template` | CSV template with example rows |
+| `GET /export-challenges` | All container challenges as CSV in the import format (re-importable) |
 
 Challenge fields of the `container` type accepted by CTFd's
 `POST /api/v1/challenges` and `PATCH /api/v1/challenges/<id>`: besides the
@@ -183,6 +193,17 @@ are accepted too), `ssh_username`, `command`, `connection_type`,
 `connection_info`, `compose_yaml`, `flag_pattern` (or `flag_mode`,
 `flag_prefix`, `flag_suffix`, `random_flag_length`), `capabilities`,
 `drop_all_caps`, `no_new_privileges`, `memory_limit`, `cpu_limit`,
-`pids_limit`, and the dynamic scoring fields. Invalid ports, SSH username,
-flag pattern or compose file are refused with CTFd's error format, e.g.
-`{"success": false, "errors": {"": ["Ports: Label \"web\" is used twice"]}}`.
+`pids_limit`, `timeout_minutes` and `max_renewals` (empty, `null` or `0` =
+global setting; 1–10080 minutes and 1–1000 renewals), `read_only_rootfs`
+(boolean), `tmpfs` (`"/tmp:size=16m, /run"`, empty = none), and the dynamic
+scoring fields. Invalid ports, SSH username, flag pattern, compose file,
+capabilities, lifetime values or tmpfs mounts are refused with CTFd's error
+format, e.g.
+`{"success": false, "errors": {"": ["Ports: Label \"web\" is used twice"]}}`
+(CTFd answers these with HTTP 500 for both create and update; nothing is
+saved).
+
+The admin view of a challenge (`GET /api/v1/challenges/<id>` as admin) also
+returns `read_only_rootfs`, `tmpfs`, `effective_timeout_minutes` and
+`effective_max_renewals`; these and the other hardening fields are removed
+from the player view.

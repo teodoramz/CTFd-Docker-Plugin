@@ -22,9 +22,11 @@ correct flags, hardening and limits.
    **Docker Compose** instead (ignores image and ports above).
 3. **Resource Limits (optional)** — memory (`512m`, `1g`), CPU (`0.5`),
    PIDs. Empty = the global defaults from Settings.
-4. **Security & Privileges** — see below.
-5. **Flag pattern** — see below.
-6. **Scoring** — standard (fixed) or dynamic:
+4. **Instance Lifetime (optional)** — see [Instance lifetime](#instance-lifetime).
+5. **Security & Privileges** — capabilities, no-new-privileges, read-only
+   root filesystem and tmpfs mounts, see below.
+6. **Flag pattern** — see below.
+7. **Scoring** — standard (fixed) or dynamic:
    - linear: `value = initial − decay × solves`
    - logarithmic: parabolic decay with a `minimum` floor.
 
@@ -63,7 +65,24 @@ Rules:
 - Invalid lists are refused when saving, with the reason (e.g.
   `Ports: "web:80:ftp": unknown protocol "ftp" (use http, https, ssh, tcp)`).
 
-## Flag patterns
+## Instance lifetime
+
+By default every instance lives for the global **Container Timeout** and can
+be extended **Max Renewals** times (Settings). A challenge can set its own:
+
+| Field | Meaning | Empty or 0 |
+|-------|---------|------------|
+| Instance lifetime (minutes) | minutes from start to automatic stop, 1–10080 | global Container Timeout |
+| Max renewals | how often a player may press "Extend", 1–1000 | global Max Renewals |
+
+The challenge's values are used everywhere: the expiry of new instances, the
+"Extend" button (it shows the extensions left and is disabled at the limit),
+the player's countdown, the admin instance table and dry run, the API and the
+CSV import/export. Each extension adds the global **Renewal Length**. Running
+instances keep the expiry they were started with; a changed lifetime applies
+to the next start. Because 0 means "global", a challenge cannot forbid
+renewals while the global setting allows them.
+
 
 | Pattern | Result |
 |---------|--------|
@@ -84,12 +103,18 @@ Random-mode details that matter:
   validating.
 - Submitting another team's flag is logged as cheating and alerted; banning
   is opt-in (Settings → Auto-ban on Flag Reuse, off by default).
+- With **Allow starting a challenge again after it is solved** (Settings, off
+  by default) a team can start a solved challenge again to replay it. Its
+  flags are answered "already solved": no second solve and no points. A
+  solved team that submits another team's flag gets "Incorrect" and an audit
+  entry (`flag_of_other_account_after_solve`), not a cheat alert; another
+  team submitting the replay flag is still caught as flag sharing.
 
 ## Security & capabilities
 
 Every container starts with **all capabilities dropped** and
 **no-new-privileges** (both toggleable per challenge, keep them on). Add back
-only what the image needs — the server enforces this whitelist:
+only what the image needs, from this list (the only ones accepted):
 
 ```
 AUDIT_WRITE, CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, KILL, NET_ADMIN,
@@ -97,9 +122,22 @@ NET_BIND_SERVICE, NET_RAW, SETGID, SETUID, SYS_ADMIN, SYS_CHROOT,
 SYS_PTRACE
 ```
 
-Anything else is silently dropped (and logged). `SYS_MODULE` and `SYS_TIME`
-are not available: they act on the Docker host itself (kernel modules, the
-host clock), not on the container. Avoid `SYS_ADMIN` unless the challenge
+The list is written comma, semicolon or space separated; case and a `CAP_`
+prefix do not matter (`cap_chown` = `CHOWN`). It is checked when the
+challenge is saved — in the admin forms, the CSV import, the API and the
+`cap_add` of every compose service — and a challenge with an unknown name
+(a typo such as `SETUDI`) or a capability outside the list is refused with
+the reason, e.g. `Capabilities: not allowed: SYS_MODULE. Allowed: AUDIT_WRITE,
+CHOWN, ...`. Nothing is dropped silently any more; challenges saved by older
+versions are still filtered at start and the dropped names logged.
+
+Not grantable, because they act on the Docker host itself or break the
+isolation: `SYS_MODULE` (kernel modules), `SYS_TIME` (the host clock is not
+namespaced), `SYS_RAWIO`, `SYS_BOOT`, `MAC_ADMIN`, `MAC_OVERRIDE`, `BPF`,
+`PERFMON`, `SYSLOG`, `ALL`, and the rest of the Linux capabilities not listed
+above (`FOWNER`, `FSETID`, `MKNOD`, `SETFCAP`, `SETPCAP`, ...). Turning **drop
+all capabilities** off gives the image Docker's default set instead (which
+includes some of those) — keep it on. Avoid `SYS_ADMIN` unless the challenge
 cannot work without it. Typical sets:
 
 | Image type | Capabilities |
@@ -111,6 +149,34 @@ cannot work without it. Typical sets:
 If your container **exits immediately** at start, missing capabilities are
 the first thing to check — the dry-run error shows the container's last log
 lines (e.g. nginx: `chown(...) failed (1: Operation not permitted)`).
+
+### Read-only root filesystem and tmpfs
+
+**Read-only root filesystem** (off by default) mounts the image read-only:
+players cannot change the challenge's files, drop tools into `/usr/bin` or
+break the instance for the next restart. Most images still need a few
+writable directories; list them in **tmpfs mounts**, comma separated, each
+`path[:options]`:
+
+```
+/tmp:size=16m, /run, /var/cache/nginx:size=16m,mode=1777
+```
+
+- Paths are absolute and may not be `/` or under `/proc`, `/sys`, `/dev`;
+  at most 10 mounts.
+- Options: `size`, `mode`, `uid`, `gid`, `nr_inodes`, and the flags `rw`,
+  `ro`, `exec`, `noexec`, `nosuid`, `nodev` (`suid` and `dev` are refused).
+  Without `size` the kernel default (half of the host's RAM) applies;
+  tmpfs content counts against the container's memory limit. Giving a
+  `size` is recommended.
+- tmpfs mounts also work without a read-only root filesystem.
+- In compose challenges both settings apply to **every** service.
+
+A tmpfs starts empty and hides what the image has at that path (OpenSSH,
+for example, needs `/run/sshd`: create it in the entrypoint when `/run` is a
+tmpfs). Typical for nginx: `/tmp, /var/cache/nginx, /run`. Writes outside
+the tmpfs mounts fail with `Read-only file system`; the dry run shows such
+errors in the logs.
 
 ## Multi-container challenges (compose)
 
@@ -157,7 +223,11 @@ single-image challenges.
 
 ## CSV bulk import
 
-`Admin → Containers → Import` (template downloadable on the page).
+`Admin → Containers → Import` (template downloadable on the page). The
+same page exports every existing container challenge in this format
+(`/admin/containers/export-challenges`); the file imports again as it is.
+Each row goes through the same checks as the admin form, so a refused row
+shows the same message.
 
 | Column | Notes | Default |
 |--------|-------|---------|
@@ -168,9 +238,12 @@ single-image challenges.
 | `ssh_username` | user in the players' ssh command | ctf |
 | `command` | supports `{FLAG}` | empty |
 | `connection_type` / `connection_info` | `http`/`tcp`/`ssh`/… + free text | ssh / empty |
-| `capabilities` | quoted, comma or semicolon separated | empty |
+| `capabilities` | quoted, comma or semicolon separated; a row with an unknown or forbidden capability is refused | empty |
 | `drop_all_caps` / `no_new_privileges` | `true`/`false` | true |
-| `memory_limit` / `cpu_limit` | per-challenge overrides | global |
+| `memory_limit` / `cpu_limit` / `pids_limit` | per-challenge overrides | global / global / 100 |
+| `timeout_minutes` / `max_renewals` | per-challenge lifetime; empty or 0 = global | global |
+| `read_only_rootfs` | `true`/`false` | false |
+| `tmpfs` | quoted, `"/tmp:size=16m, /run"` | empty |
 | `compose_yaml` | quoted multi-line YAML (the importer handles newlines inside quotes) | empty |
 | `flag_pattern` | `CTF{static}` or `CTF{x_<ran_12>}`; required, validated by the server | — |
 | `scoring_type` | `standard` or `dynamic` | standard |
@@ -198,3 +271,6 @@ capture the flag once yourself.
   hostname (`db`), not `localhost`.
 - **Web challenge on port 80 as root** → needs `NET_BIND_SERVICE` (binding
   <1024 with capabilities dropped fails even as root).
+- **Read-only root filesystem and the container exits** → a directory it
+  writes to is missing from the tmpfs mounts (look for `Read-only file
+  system` in the dry-run logs).

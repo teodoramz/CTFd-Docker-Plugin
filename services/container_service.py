@@ -19,6 +19,7 @@ from ..utils.errors import (
     AlreadySolved, ChallengeUnavailable, ContainerLimitReached,
     DockerUnavailable, ProvisioningBusy, RenewalLimitReached, StartInProgress,
 )
+from ..utils.lifetime import renewals_left
 from ..utils.limits import limit_message, parse_limit
 from ..utils.naming import container_base_name
 from ..utils.ports import endpoint_view, label_slug, ports_map_key
@@ -220,8 +221,11 @@ class ContainerService:
             self.stop_instance(old, user_id, reason='expired')
         
         # 5. Create instance record (status=pending)
-        # Set expiration based on global timeout setting
-        expires_at = datetime.utcnow() + timedelta(minutes=challenge.get_timeout_minutes())
+        # Expiry: the challenge's own timeout when set, else the global one.
+        # The Redis key, the Docker label and the 1-minute sweep all follow
+        # this expires_at.
+        timeout_minutes = challenge.get_timeout_minutes()
+        expires_at = datetime.utcnow() + timedelta(minutes=timeout_minutes)
         
         # Generate flag
         flag_plaintext = self.flag_service.generate_unique_flag(challenge, account_id=account_id)
@@ -252,7 +256,8 @@ class ContainerService:
             challenge_id=challenge_id,
             account_id=account_id,
             user_id=user_id,
-            details={'expires_at': expires_at.isoformat()}
+            details={'expires_at': expires_at.isoformat(), 'timeout_minutes': timeout_minutes,
+                     'max_renewals': challenge.get_max_renewals()}
         )
         
         db.session.commit()
@@ -688,10 +693,10 @@ class ContainerService:
             Updated instance
         """
         challenge = ContainerChallenge.query.get(instance.challenge_id)
-        
-        # Check renewal limit
+
+        # Check renewal limit (the challenge's own value, else the global one)
         max_renewals = challenge.get_max_renewals()
-        if instance.renewal_count >= max_renewals:
+        if renewals_left(instance.renewal_count, max_renewals) < 1:
             raise RenewalLimitReached(f"Maximum renewals ({max_renewals}) reached")
         
         # Extend expiration by the configured amount (default 5 minutes)

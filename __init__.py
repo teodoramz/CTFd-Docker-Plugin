@@ -47,6 +47,7 @@ from .services import (
 from .routes import user_bp, admin_bp
 from .utils.ports import PortSpecError, challenge_port_fields
 from .utils.flag_pattern import FlagPatternError, flag_fields
+from .utils.lifetime import clean_lifetime_fields
 from .routes.user import set_services as set_user_services
 from .routes.admin import set_services as set_admin_services
 
@@ -130,9 +131,14 @@ class ContainerChallengeType(BaseChallenge):
             raise ChallengeCreateException('Flag: a flag pattern is required, e.g. CTF{<ran_16>}')
         mapped_data.update(flags)
 
+        # Lifetime overrides: empty/0 = global setting
+        try:
+            mapped_data.update(clean_lifetime_fields(mapped_data))
+        except ValueError as e:
+            raise ChallengeCreateException(str(e))
+
         # Convert numeric fields (forms send strings; empty means "use default")
         int_fields = ('container_initial', 'container_minimum', 'container_decay',
-                      'timeout_minutes', 'max_renewals',
                       'random_flag_length', 'pids_limit', 'value')
         for key in int_fields:
             if key in mapped_data:
@@ -283,6 +289,15 @@ class ContainerChallengeType(BaseChallenge):
         for key, value in (flags or {}).items():
             setattr(challenge, key, value)
 
+        # Lifetime overrides: validated; empty/0 clears back to the global setting
+        try:
+            lifetime = clean_lifetime_fields(data)
+        except ValueError as e:
+            raise ChallengeUpdateException(str(e))
+        for key, value in lifetime.items():
+            data.pop(key, None)
+            setattr(challenge, key, value)
+
         if compose_yaml:
             # Multi-container mode: validate the compose definition up front
             from .utils.compose import ComposeValidationError, compose_endpoints, get_entry_service, parse_compose
@@ -346,7 +361,7 @@ class ContainerChallengeType(BaseChallenge):
                 value = int(value)
             elif db_attr in ('cpu_limit',):
                 value = float(value)
-            elif db_attr in ('timeout_minutes', 'max_renewals', 'random_flag_length', 'pids_limit'):
+            elif db_attr in ('random_flag_length', 'pids_limit'):
                 value = int(value)
             # Security capabilities should be stored as booleans
             elif db_attr in ('drop_all_caps', 'no_new_privileges'):
@@ -740,6 +755,10 @@ def _ensure_schema():
             'compose_yaml': 'TEXT',
             'port_spec': 'TEXT',
             'ssh_username': 'VARCHAR(64)',
+            # Present since the first version; listed so a table created by
+            # an older fork without them still gets them
+            'timeout_minutes': 'INTEGER',
+            'max_renewals': 'INTEGER',
         },
         ContainerInstance.__table__.name: {'container_ids': 'JSON'},
     }

@@ -19,6 +19,7 @@ from ..utils.errors import (
     AlreadySolved, ChallengeUnavailable, ContainerLimitReached,
     DockerUnavailable, ProvisioningBusy, RenewalLimitReached, StartInProgress,
 )
+from ..utils.caps import split_caps
 from ..utils.lifetime import renewals_left
 from ..utils.limits import limit_message, parse_limit
 from ..utils.naming import container_base_name
@@ -402,9 +403,8 @@ class ContainerService:
                                 f'traefik.http.services.{service_name}.loadbalancer.server.port': str(e['port']),
                             })
 
-                    cap_list = []
-                    if challenge.capabilities:
-                        cap_list = [cap.strip() for cap in challenge.capabilities.split(',') if cap.strip()]
+                    # Validated when saved; filtered again in create_container
+                    cap_list = split_caps(challenge.capabilities)
 
                     security_options = []
                     if getattr(challenge, 'no_new_privileges', True):

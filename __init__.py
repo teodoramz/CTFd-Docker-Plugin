@@ -49,6 +49,7 @@ from .utils.ports import PortSpecError, challenge_port_fields
 from .utils.flag_pattern import FlagPatternError, flag_fields
 from .utils.lifetime import clean_lifetime_fields
 from .utils.rootfs import clean_rootfs_fields
+from .utils.caps import CapabilityError, caps_text
 from .routes.user import set_services as set_user_services
 from .routes.admin import set_services as set_admin_services
 
@@ -143,6 +144,13 @@ class ContainerChallengeType(BaseChallenge):
             mapped_data.update(clean_rootfs_fields(mapped_data))
         except ValueError as e:
             raise ChallengeCreateException(str(e))
+
+        # Capabilities: unknown or forbidden ones are refused now, not at start
+        if 'capabilities' in mapped_data:
+            try:
+                mapped_data['capabilities'] = caps_text(mapped_data['capabilities'])
+            except CapabilityError as e:
+                raise ChallengeCreateException(str(e))
 
         # Convert numeric fields (forms send strings; empty means "use default")
         int_fields = ('container_initial', 'container_minimum', 'container_decay',
@@ -319,6 +327,13 @@ class ContainerChallengeType(BaseChallenge):
         for key, value in rootfs.items():
             data.pop(key, None)
             setattr(challenge, key, value)
+
+        # Capabilities: unknown or forbidden ones are refused now, not at start
+        if 'capabilities' in data:
+            try:
+                data['capabilities'] = caps_text(data['capabilities'])
+            except CapabilityError as e:
+                raise ChallengeUpdateException(str(e))
 
         if compose_yaml:
             # Multi-container mode: validate the compose definition up front

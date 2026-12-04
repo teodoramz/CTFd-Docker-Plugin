@@ -240,6 +240,9 @@
     </div>
 
     <label class="font-weight-bold mb-2">Grant Specific Capabilities (cap_add)</label>
+    <small class="form-text text-muted mb-2">
+        These are the only capabilities a challenge may add back; any other name is refused when the challenge is saved.
+    </small>
     <div class="capabilities-grid" style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; background: #f8f9fa; padding: 15px; border-radius: 5px;">
         
         <div>
@@ -263,6 +266,7 @@
         <div>
             <strong style="color: #6c757d;">System & Kernel</strong>
             <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="SYS_PTRACE" id="cap_ptrace"><label for="cap_ptrace" title="Required for strace, gdb">SYS_PTRACE</label></div>
+            <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="KILL" id="cap_kill"><label for="cap_kill" title="Send signals to processes of other users">KILL</label></div>
             <div class="form-check"><input class="form-check-input cap-checkbox" type="checkbox" value="SYS_ADMIN" id="cap_sadmin"><label class="text-danger font-weight-bold" for="cap_sadmin" title="Effectively root on the host. Highly dangerous.">SYS_ADMIN</label></div>
         </div>
     </div>

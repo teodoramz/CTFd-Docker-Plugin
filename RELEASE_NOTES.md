@@ -1,19 +1,26 @@
-Changes on top of the original plugin ([phannhat17/CTFd-Docker-Plugin](https://github.com/phannhat17/CTFd-Docker-Plugin)):
+Changes since v1.0.0 of this fork of [phannhat17/CTFd-Docker-Plugin](https://github.com/phannhat17/CTFd-Docker-Plugin). The full list is in [CHANGELOG.md](CHANGELOG.md).
 
-## Added
+## Highlights
 
-- **Per-challenge Linux capabilities control**: challenges drop ALL Docker capabilities by default and can re-add only what the image needs, chosen from a checkbox grid in the challenge create/update forms. The selection is enforced server-side against a whitelist — anything else is dropped and logged. A `no-new-privileges` toggle is included (on by default).
-- **CI pipeline**: Python and JavaScript sources are validated on every push and pull request.
-- **Release pipeline**: tagged versions (`v*`) are validated, packaged and published automatically as a GitHub Release with the `containers.zip` asset — already wrapped in the `containers/` folder, so it extracts straight into `CTFd/plugins/` with no renaming.
+- **Per-challenge instance lifetime**: a challenge can set its own lifetime (minutes) and renewal limit; empty or 0 uses the global settings. Applies to expiry, the Extend button (shows the extensions left), the player countdown, the admin views, the APIs and the CSV import/export.
+- **Read-only root filesystem** per challenge, with **tmpfs mounts** for the directories the image writes to (e.g. `/tmp:size=16m, /run`).
+- **Capabilities are checked when a challenge is saved**: an unknown or not allowed capability is refused with the reason (forms, CSV import, API, compose `cap_add`) instead of being dropped at container start.
+- **Allow starting a challenge again after it is solved** (setting, off by default): replays never score twice and do not raise false cheat alerts.
+- **Labelled ports** (`terminal:7681:http, ssh:22:ssh, web:80:http`): one row per endpoint for players, with links and ready-to-copy `ssh` / `nc` commands.
+- **Docker-compose challenges** (safe subset, per-instance network), player **Restart**, board indicator, admin **dry run**, audit log page, CSV exports, health cards and Discord infrastructure alerts.
+- **Challenge CSV export** in the import format.
+- Many fixes: flags accepted on the wrong challenge, hidden or locked challenges startable through the API, Docker over SSH session exhaustion, reconnects after Docker or Redis outages, port locks, form bugs. The Docker SSH key is no longer stored in the database.
 
-## Fixed
+## Upgrade notes
 
-- **Importing a CTFd export backup** containing container challenge data no longer breaks: timestamps that arrive as strings from the import are now safely converted back to datetimes (`SafeDateTime` column type).
-- **Dynamic scoring fields** (`initial`/`decay`/`minimum`) are correctly mapped for container challenges, fixing the capabilities-era database mismatch.
+- New database columns are added automatically at startup.
+- `timeout_minutes` / `max_renewals` stored on a challenge were ignored by earlier versions and are used now; check the dashboard Time column or the CSV export after upgrading.
+- Auto-ban on flag reuse is opt-in (default: log, audit and alert only).
+- A challenge with a capability outside the allowed list must be fixed when it is next saved; the error lists the allowed set.
 
 ## Installation
 
 1. Download `containers.zip` below and extract it into `CTFd/plugins/`
-2. Mount the Docker socket into the CTFd container (see README)
+2. Mount the Docker socket into the CTFd container, or configure Docker over SSH (see README)
 3. Enable Redis keyspace notifications: `redis-server --notify-keyspace-events Ex`
 4. Configure the plugin under **Admin → Containers → Settings**

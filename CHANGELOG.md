@@ -1,8 +1,36 @@
 # Changelog
 
-## Unreleased (feature-labelled-ports-and-fixes)
+## v2.1.0 (unreleased)
+
+First release of this fork since `v1.0.0`. The number continues the
+upstream `v2.0.x` line this fork is built on (it contains upstream
+`v2.0.3`). Upstream's later tag `2.1.0` (without `v`) is an unrelated
+rewrite and not part of this plugin; this fork's tags start with `v`, which
+the release workflow builds on.
 
 ### Added
+- **Per-challenge instance lifetime**: a challenge's own `timeout_minutes`
+  and `max_renewals` win over the global Container Timeout and Max Renewals
+  (empty or 0 = global; 1-10080 minutes, 1-1000 renewals, validated when
+  saved). Used for the expiry of new instances, renewals, the player
+  countdown, the admin instance table ("n/m renewals, X min (challenge)")
+  and dry run, the APIs and the CSV import/export. New "Instance Lifetime"
+  section in the create/edit forms with the global values as placeholders.
+  The player API returns `renewals_left` and `timeout_minutes`; the Extend
+  button shows the extensions left and is disabled at the limit
+- **Read-only root filesystem** per challenge (`read_only_rootfs`, off by
+  default) and **tmpfs mounts** (`tmpfs`, e.g. `/tmp:size=16m, /run`;
+  absolute paths outside `/proc`, `/sys`, `/dev`, options `size`, `mode`,
+  `uid`, `gid`, `nr_inodes`, `rw`/`ro`, `exec`/`noexec`, `nosuid`, `nodev`,
+  at most 10), passed to Docker for single-image and every compose service.
+  Columns are added to existing databases at startup
+- Setting **Allow starting a challenge again after it is solved**
+  (`allow_start_after_solve`, off by default = the previous refusal)
+- **Challenge CSV export** (`/admin/containers/export-challenges`, linked
+  from the Import page) in the import format; the import and template gain
+  `pids_limit`, `timeout_minutes`, `max_renewals`, `read_only_rootfs` and
+  `tmpfs` columns
+- Integration check `check_per_challenge_limits.py`
 - **Labelled ports**: a challenge lists its ports as `label:port:protocol`
   (`terminal:7681:http, ssh:22:ssh, web:80:http`; protocols http, https,
   ssh, tcp). Players get one row per endpoint in that order: an "open" link
@@ -20,55 +48,6 @@
   raw pattern
 - Unit tests (`tests/`, pure Python, run in CI) and the integration checks
   used against a real CTFd (`tests/integration/`)
-
-### Fixed
-- A random flag issued for one challenge was accepted on another challenge
-  of the same account; the flag lookup is now scoped to the challenge
-- `/restart` ignored the concurrent-container limit
-- Hidden challenges and challenges with unsolved prerequisites could be
-  started, restarted and renewed through the container API
-- Docker host restarts or network drops required a CTFd restart; the plugin
-  now reconnects with backoff and players get a clear 503 meanwhile
-- Docker over SSH failed with `ChannelException(2, 'Connect failed')` after a
-  few different API calls (docker-py opened more SSH sessions than sshd's
-  `MaxSessions`); sessions are now pooled and capped
-- Redis expiry listener died on the first Redis error; it now reconnects,
-  and a renewal recreates a missing expiry key
-- Port locks were held for their whole TTL after provisioning; they are now
-  released on success and on failure, and ports are picked in random order
-- The challenge edit form changed static flags containing `"`, `&`, `<` or
-  `>` into HTML entities when saved
-- Audit entries written after the instance commit were lost; pruning old
-  instances no longer deletes their audit rows
-- A zero instance timeout expired instances immediately; renewal limit
-  answers 409
-- Image list failed when another workload removed an image concurrently
-- Container names derived from challenge names Docker refuses
-
-### Security
-- The player challenge payload no longer contains image, compose file,
-  capabilities, limits, ports or other admin-only fields
-- The Docker SSH private key is kept only on disk (mode 600), never in the
-  database, settings page, config API or CTFd export; keys stored by older
-  versions are moved on first start. Settings are validated (hostnames,
-  ports, SSH user, known_hosts entries, webhook URL) before anything is
-  saved; host keys are never accepted on first use
-- Auto-ban on flag reuse is opt-in (default: log, audit, alert only);
-  Discord alerts carry a flag fingerprint, not the flag
-- Static flags are compared in constant time
-- `SYS_MODULE` and `SYS_TIME` removed from the capability whitelist
-- Player and admin pages build dynamic text with `textContent`
-
-### Changed
-- `requirements.txt`: upper bounds; `cryptography`, `requests` and the
-  unused `openpyxl` removed (CTFd ships the first two); `pyyaml` added
-- The unused Excel import endpoint was removed
-- Subdomain network defaults to `ctfd-challenges` and is created when
-  missing
-
-## Previous unreleased work (feature-solve-bugs-and-import)
-
-### Added
 - **Docker-compose support for multi-container challenges**: safe compose
   subset (`image`, `command`, `environment`, `ports`, `cap_add`,
   `depends_on`), dedicated per-instance network with service-name DNS,
@@ -112,7 +91,54 @@
 - Documentation set: architecture, admin guide, challenge authoring guide,
   API reference, changelog
 
+### Changed
+- Capabilities are checked when a challenge is saved (forms, CSV import,
+  API, compose `cap_add`): an unknown name or one outside the allowed list
+  (`AUDIT_WRITE, CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, KILL, NET_ADMIN,
+  NET_BIND_SERVICE, NET_RAW, SETGID, SETUID, SYS_ADMIN, SYS_CHROOT,
+  SYS_PTRACE`) is refused with the reason instead of being dropped silently
+  at container start. `cap_` prefixes, lower case and comma/semicolon/space
+  separators are accepted; the stored value is normalised. Values saved by
+  older versions are still filtered at start
+- With replays allowed, only a fresh correct flag stops an instance; an
+  "already solved" answer for an older flag no longer stops the running
+  replay instance
+- `requirements.txt`: upper bounds; `cryptography`, `requests` and the
+  unused `openpyxl` removed (CTFd ships the first two); `pyyaml` added
+- The unused Excel import endpoint was removed
+- Subdomain network defaults to `ctfd-challenges` and is created when
+  missing
+
 ### Fixed
+- The create form never wired its security checkboxes (the script is
+  loaded after `DOMContentLoaded`), so ticked capabilities were not saved
+- The edit form could overwrite a challenge's saved capabilities with the
+  SSH defaults; the `KILL` capability was missing from the checkbox grid
+- A solved account submitting another account's flag (possible when CTFd
+  lets solved accounts submit) was reported as flag sharing; it is now
+  "Incorrect" with an audit warning `flag_of_other_account_after_solve`
+- A random flag issued for one challenge was accepted on another challenge
+  of the same account; the flag lookup is now scoped to the challenge
+- `/restart` ignored the concurrent-container limit
+- Hidden challenges and challenges with unsolved prerequisites could be
+  started, restarted and renewed through the container API
+- Docker host restarts or network drops required a CTFd restart; the plugin
+  now reconnects with backoff and players get a clear 503 meanwhile
+- Docker over SSH failed with `ChannelException(2, 'Connect failed')` after a
+  few different API calls (docker-py opened more SSH sessions than sshd's
+  `MaxSessions`); sessions are now pooled and capped
+- Redis expiry listener died on the first Redis error; it now reconnects,
+  and a renewal recreates a missing expiry key
+- Port locks were held for their whole TTL after provisioning; they are now
+  released on success and on failure, and ports are picked in random order
+- The challenge edit form changed static flags containing `"`, `&`, `<` or
+  `>` into HTML entities when saved
+- Audit entries written after the instance commit were lost; pruning old
+  instances no longer deletes their audit rows
+- A zero instance timeout expired instances immediately; renewal limit
+  answers 409
+- Image list failed when another workload removed an image concurrently
+- Container names derived from challenge names Docker refuses
 - **Random flag length**: `<ran_N>` now yields exactly N characters — the
   anti-collision fingerprint is embedded inside the requested length
   (previously appended, so `<ran_8>` silently produced 16 chars)
@@ -140,8 +166,34 @@
   (`container_challenge`, not `challenges`)
 
 ### Security
+- The player challenge payload no longer contains image, compose file,
+  capabilities, limits, ports or other admin-only fields
+- The Docker SSH private key is kept only on disk (mode 600), never in the
+  database, settings page, config API or CTFd export; keys stored by older
+  versions are moved on first start. Settings are validated (hostnames,
+  ports, SSH user, known_hosts entries, webhook URL) before anything is
+  saved; host keys are never accepted on first use
+- Auto-ban on flag reuse is opt-in (default: log, audit, alert only);
+  Discord alerts carry a flag fingerprint, not the flag
+- Static flags are compared in constant time
+- `SYS_MODULE` and `SYS_TIME` removed from the capability whitelist
+- Player and admin pages build dynamic text with `textContent`
 - Capability whitelist enforced server-side; `no-new-privileges` and
   drop-all-caps defaults per challenge
 - Compose definitions reject `volumes`, `privileged`, `network_mode`,
   `build` and any other unsupported key at save time
 - Per-instance networks isolate compose instances of different accounts
+
+### Upgrade notes
+- `timeout_minutes` and `max_renewals` of a challenge were stored but
+  ignored by earlier versions. Challenges that already carry a value (for
+  example set through the API by a sync tool) use it after the upgrade:
+  check the Time column of the dashboard or the CSV export.
+- The capability check applies when a challenge is next saved; fix any
+  refused capability then (the message lists the allowed set).
+
+## v1.0.0 (2026-07-16)
+
+First release of the fork: per-challenge Linux capabilities (drop all,
+re-add from a whitelist, `no-new-privileges`), CI and release pipelines,
+CTFd backup import fix (`SafeDateTime`), dynamic scoring field mapping.

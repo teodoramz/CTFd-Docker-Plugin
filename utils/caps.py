@@ -93,7 +93,7 @@ def validate_caps(value) -> list:
         problems.append('not a Linux capability: ' + ', '.join(unknown))
     if problems:
         raise CapabilityError(
-            f"Capabilities {'; '.join(problems)}. Allowed: {allowed_list()}"
+            f"Capabilities: {'; '.join(problems)}. Allowed: {allowed_list()}"
         )
     return names
 

@@ -8,13 +8,14 @@ Per-challenge limits against the running plugin:
   2. read-only root filesystem: nginx with read_only_rootfs and tmpfs
      /tmp, /var/cache/nginx, /run serves its page (inspect the printed
      container on the Docker host: ReadonlyRootfs and Tmpfs)
-  3. invalid capabilities, lifetime values and tmpfs mounts are refused with
-     HTTP 400 on create and on update
+  3. invalid capabilities, lifetime values and tmpfs mounts are refused on
+     create and on update with a clear message (CTFd answers a refused
+     challenge with HTTP 500 and {"errors": {"": [message]}}) and nothing is saved
   4. allow_start_after_solve: off -> starting a solved challenge gives 409;
      on -> it starts, its flag is answered "already solved" without a second
      solve or points, a solved player's submission of someone else's flag is
-     not a cheat entry, while that player's replay flag submitted by another
-     player still is
+     "Incorrect" without a cheat entry, while that player's replay flag
+     submitted by another player still is one
 Prints CONTAINER <id> lines for the checks on the Docker host. Needs
 plugindev/multiport:1 and nginx:1.27-alpine on the Docker host.
 """
@@ -171,10 +172,15 @@ try:
         r = admin.post('/api/v1/challenges', dict(name='Limits refused', category='Dev', type='container',
                                                   image='plugindev/multiport:1', port_spec='web:80:http',
                                                   flag_pattern='CTF{x}', value=1, state='hidden', **fields))
-        errors = r.json().get('errors') or {}
-        check(f'create {fields}', r.status_code == 400, '; '.join(sum(errors.values(), []))[:160])
+        message = '; '.join(sum((r.json().get('errors') or {}).values(), []))
+        check(f'create {fields}', r.status_code in (400, 500) and message, f'{r.status_code} {message[:150]}')
     r = admin.api('PATCH', f'/api/v1/challenges/{ro}', json={'capabilities': 'NET_ADMIN,SYS_MODULE'})
-    check('update with SYS_MODULE', r.status_code == 400, r.json().get('errors'))
+    message = '; '.join(sum((r.json().get('errors') or {}).values(), []))
+    check('update with SYS_MODULE', r.status_code in (400, 500) and 'SYS_MODULE' in message,
+          f'{r.status_code} {message[:80]}')
+    stored = admin.get(f'/api/v1/challenges/{ro}').json()['data']
+    check('update refused as a whole', stored.get('capabilities') == 'CHOWN,SETUID,SETGID,NET_BIND_SERVICE',
+          stored.get('capabilities'))
     check('no "Limits refused" challenge was created', 'Limits refused' not in challenge_ids())
 
     print('== 4. start after solve')
@@ -195,8 +201,11 @@ try:
     other = start(p2, replay).json()
     p2_flag = flag_of(other)
     res = submit(p3, replay, p2_flag)
+    # CTFd answers every submission of a solved account with "already_solved"
+    # and the plugin's verdict in the message
     check("solved player submits another player's flag: incorrect, no cheat entry",
-          res['status'] == 'incorrect' and cheat_count() == cheats, f"{res['status']}, cheats {cheats}->{cheat_count()}")
+          res['message'].startswith('Incorrect') and cheat_count() == cheats,
+          f"{res['status']} \"{res['message']}\", cheats {cheats}->{cheat_count()}")
     res = submit(p2, replay, replay_flag)
     check("another player submits the replay flag: still a cheat entry",
           res['status'] == 'incorrect' and cheat_count() == cheats + 1, f"{res['status']}, cheats {cheats}->{cheat_count()}")

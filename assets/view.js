@@ -192,9 +192,24 @@ function createChallengeLinkElement(data, parent) {
     }
 }
 
-function view_container_info(challenge_id) {
+function view_container_info(challenge_id, quiet) {
     // console.log("[Container] Fetching info for challenge", challenge_id);
-    let alert = resetAlert();
+    // quiet (the first look when the challenge opens): no loading indicator and
+    // the Fetch button is there at once; the answer then replaces it if this
+    // challenge already has an instance.
+    let alert;
+    if (quiet) {
+        alert = document.getElementById("deployment-info");
+        alert.textContent = "";
+        alert.classList.remove("alert-danger");
+        const createBtn = document.getElementById("create-chal");
+        if (createBtn) {
+            createBtn.classList.remove('d-none');
+            createBtn.disabled = false;
+        }
+    } else {
+        alert = resetAlert();
+    }
 
     fetch("/api/v1/containers/info/" + challenge_id, {
         method: "GET",
@@ -206,6 +221,9 @@ function view_container_info(challenge_id) {
         .then(response => response.json())
         .then(data => {
             // console.log("[Container] Info response:", data);
+            if (quiet && containerRequestInFlight) {
+                return; // the player already pressed Fetch: its answer wins
+            }
             alert.textContent = ""; // Remove spinner
 
             if (data.status == "not_found") {
@@ -235,11 +253,18 @@ function view_container_info(challenge_id) {
         })
         .catch(error => {
             console.error("[Container] Fetch error:", error);
+            if (quiet && containerRequestInFlight) {
+                return;
+            }
             alert.textContent = "Error fetching container info.";
             alert.classList.add("alert-danger");
             toggleChallengeCreate();
         })
-        .finally(enableButtons);
+        .finally(function () {
+            if (!(quiet && containerRequestInFlight)) {
+                enableButtons();
+            }
+        });
 }
 
 function container_request(challenge_id) {
@@ -463,7 +488,7 @@ function container_restart(challenge_id) {
             const challengeId = deploymentDiv.getAttribute('data-challenge-id');
             if (challengeId) {
                 // console.log("[Container] Template loaded! Challenge ID:", challengeId);
-                view_container_info(parseInt(challengeId));
+                view_container_info(parseInt(challengeId), true);
                 return true;
             }
         }
@@ -529,13 +554,9 @@ function container_restart(challenge_id) {
             const containerDiv = document.createElement('div');
             containerDiv.className = 'mb-3 text-center deployment-actions-injected';
             containerDiv.innerHTML = `
-                <div class="alert alert-primary" id="deployment-info">
-                    <div class="spinner-border text-primary" role="status">
-                        <span class="visually-hidden">Loading...</span>
-                    </div>
-                </div>
+                <div class="alert alert-primary" id="deployment-info"></div>
                 <span>
-                    <button onclick="container_request(${challengeId})" class="btn btn-primary d-none" id="create-chal">
+                    <button onclick="container_request(${challengeId})" class="btn btn-primary" id="create-chal">
                         <small style="color: white"> Fetch Instance </small>
                     </button>
                     <button onclick="container_renew(${challengeId})" class="btn btn-info d-none" id="extend-chal">
@@ -555,12 +576,12 @@ function container_restart(challenge_id) {
             if (descSection) {
                 descSection.after(containerDiv);
                 // console.log("[Container] UI injected, calling view_container_info");
-                view_container_info(challengeId);
+                view_container_info(challengeId, true);
                 return true;
             } else {
                 challengeBody.insertBefore(containerDiv, challengeBody.firstChild);
                 // console.log("[Container] UI injected at top, calling view_container_info");
-                view_container_info(challengeId);
+                view_container_info(challengeId, true);
                 return true;
             }
         }

@@ -1,6 +1,15 @@
 # Changelog
 
-## v2.1.0 (unreleased)
+## v2.1.1
+
+### Changed
+- **No loading indicator when a challenge opens**: the Fetch Instance button
+  is there at once and the instance check runs in the background; if the
+  challenge already has an instance its connection info replaces the button.
+  A press on Fetch while the limit is reached still names the running
+  instance.
+
+## v2.1.0
 
 First release of this fork since `v1.0.0`. The number continues the
 upstream `v2.0.x` line this fork is built on (it contains upstream

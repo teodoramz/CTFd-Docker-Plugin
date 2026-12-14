@@ -73,6 +73,8 @@ stateDiagram-v2
     provisioning --> running: container(s) up + startup verified
     provisioning --> error: image missing / crash on start / throttle
     running --> stopping: stop requested
+    pending --> stopping: stop during the start
+    provisioning --> stopping: stop during the start
     stopping --> stopped: docker stop confirmed
     running --> solved: correct flag submitted
     running --> stopped: expired / died (reconcile)
@@ -88,6 +90,19 @@ Notes:
 - A failed `docker stop` never fakes success — the instance goes to `error`
   and the reconcile job retries cleanup, so containers are never silently
   orphaned as "stopped".
+- Every status change is a compare-and-set update (`UPDATE … WHERE id = ?
+  AND status IN (…)`, rules in `utils/lifecycle.py`), so the database
+  decides between two requests, two workers or a request and a job. A stop
+  claims the instance (`stopping`, `stopped_at` = when the stop began) and
+  only that stop removes containers, releases ports, invalidates the flag
+  and logs; a second stop returns at once. A start turns `running` only
+  while the row is still `provisioning`: after a stop during the start it
+  removes what it created and answers 409 `stopped`.
+- Starts of one account run one at a time (Redis lock
+  `containers:start_lock:<account>`, a lock inside the worker without
+  Redis). After taking the lock the start reads in a new transaction: under
+  MariaDB/MySQL REPEATABLE READ an earlier snapshot would not show the
+  instance another request started meanwhile.
 
 ## Provisioning Flow
 
@@ -161,7 +176,7 @@ Per-instance networks carry the same labels.
 | Job | Interval | What it does |
 |-----|----------|--------------|
 | `cleanup_expired` | 1 min | Stops instances whose `expires_at` passed (Redis backup path) |
-| `recover_stale` | 1 min | Fails instances stuck in `pending`/`stopping` (>5 min) or `provisioning` (>10 min) |
+| `recover_stale` | 1 min | Fails instances stuck in `pending` (>5 min) or `provisioning` (>10 min); retries a stop that began more than 5 min ago and is still `stopping` (never one in progress) |
 | `reconcile_docker` | 1 min | DB ⇄ Docker sync: instances with missing containers → `died`; orphaned containers/networks → removed. Compose instances count **all** services — one dead service marks the whole instance died. A failed listing skips the run; an instance is `died` only after two listings in a row miss it and a lookup by id confirms it (`utils/reconcile.py`) |
 | `infra_check` | 1 min | Discord alerts: Docker unreachable, port pool ≤5% free (15-min cooldown per alert type) |
 | `cleanup_old` | 1 h | Deletes `stopped` rows older than 24h and `error` rows older than 1h |

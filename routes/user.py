@@ -27,7 +27,9 @@ logger = logging.getLogger(__name__)
 
 user_bp = Blueprint('containers_user', __name__, url_prefix='/api/v1/containers')
 
-ACTIVE_INSTANCE_STATES = ('running', 'provisioning', 'stopping', 'error')
+# Instances Terminate/Restart act on ('pending': a start that has not
+# reached provisioning yet - a stop then wins over it too)
+ACTIVE_INSTANCE_STATES = ('running', 'pending', 'provisioning', 'stopping', 'error')
 RUNNING_LIKE_STATES = ('running', 'provisioning')
 
 # Global services (will be injected by plugin init)
@@ -273,8 +275,10 @@ def request_container():
             container_service.stop_instance(existing, user.id, reason='expired')
             existing = None
 
-        if existing and not existing.is_expired():
-            # Return existing instance
+        if existing and existing.status == 'running' and not existing.is_expired():
+            # Return existing instance. One that is still starting is
+            # returned by start_instance below once its start has finished
+            # (it waits for the account's start lock), with its connection.
             return jsonify({
                 'status': 'existing',
                 'instance_uuid': existing.uuid,
@@ -282,15 +286,17 @@ def request_container():
                 **lifetime_fields(existing, challenge),
             })
         
-        # Create new instance
-        instance = container_service.create_instance(
+        # Create a new instance. Two starts at the same moment (two tabs) are
+        # serialised per account: the second gets the instance the first one
+        # started ('existing'), or the limit message for another challenge.
+        instance, created = container_service.start_instance(
             challenge_id=challenge_id,
             account_id=account_id,
             user_id=user.id
         )
-        
+
         return jsonify({
-            'status': 'created',
+            'status': 'created' if created else 'existing',
             'instance_uuid': instance.uuid,
             'connection': serialize_connection(instance),
             **lifetime_fields(instance, challenge),
@@ -540,14 +546,19 @@ def restart_container():
 
         if instance:
             # Any reason != 'solved' drops the temporary flag; restart
-            # generates a fresh flag with the new instance.
+            # generates a fresh flag with the new instance. A restart of an
+            # instance that is still starting stops that start; a second
+            # restart at the same moment finds the instance already stopping
+            # (no second stop).
             if not container_service.stop_instance(instance, user.id, reason='restart'):
                 return jsonify({'error': 'Could not stop the current instance - please try again'}), 500
 
-        # Create a fresh instance. create_instance() applies the same checks
+        # Create a fresh instance. start_instance() applies the same checks
         # as /request, including the per-account concurrent limit: restarting
-        # a challenge with no live instance must not bypass it.
-        instance = container_service.create_instance(
+        # a challenge with no live instance must not bypass it. Of two
+        # restarts at the same moment, the second gets the instance the
+        # first one started.
+        instance, _ = container_service.start_instance(
             challenge_id=challenge_id,
             account_id=account_id,
             user_id=user.id

@@ -8,8 +8,6 @@ CTFd._internal.challenge.submit = function (preview) {
     var challenge_id = parseInt(CTFd.lib.$("#challenge-id").val());
     var submission = CTFd.lib.$("#challenge-input").val().trim();
 
-    let alert = resetAlert();
-
     var body = {
         challenge_id: challenge_id,
         submission: submission,
@@ -37,61 +35,139 @@ function mergeQueryParams(parameters, queryParameters) {
     return queryParameters;
 }
 
-var expiryTickerInterval = null;
-var expiryResyncTriggered = false;
-// The start (Fetch or Restart) the page is waiting for: {alert, timer}
-var currentStart = null;
+// ---------------------------------------------------------------------------
+// One challenge window at a time.
+//
+// CTFd runs this script again every time a challenge opens, and it does so
+// BEFORE the new challenge's HTML replaces the previous one in the (hidden)
+// challenge window. So nothing here may trust "whatever is in the page":
+// the challenge on screen is a "view" - its id and its own root element
+// (.deployment-actions) - and every answer, poll and timer belongs to the
+// view it was made for. Once that view is no longer the one on screen (the
+// window was closed, another challenge opened) its late answers and timers
+// change nothing. State that must outlive one run of this script lives on
+// window.__containersView.
+var containersState = window.__containersView || (window.__containersView = {
+    view: null,      // the challenge on screen: {id, root, start, timers, ...}
+    watcher: null,   // waits for the next challenge's HTML
+    watchTimer: null,
+    hooked: false    // window-close listener installed
+});
 
-// True while a start runs, or waits in the queue, for the challenge on
-// screen. A start left behind by a closed challenge does not count.
-function startPendingHere() {
-    return currentStart !== null && currentStart.alert.isConnected;
+function cvLive(view) {
+    return !!view && !view.closed && containersState.view === view && view.root.isConnected;
 }
 
-function clearExpiryTicker() {
-    if (expiryTickerInterval) {
-        clearInterval(expiryTickerInterval);
-        expiryTickerInterval = null;
+function cvClearTimers(view) {
+    if (!view) return;
+    clearInterval(view.timers.ticker);
+    clearTimeout(view.timers.queue);
+    clearTimeout(view.timers.poll);
+    view.timers = {};
+}
+
+// The challenge on screen changes (closed, or another one opens): its
+// timers stop and its answers from now on are ignored.
+function cvAbandon() {
+    const view = containersState.view;
+    if (view) {
+        view.closed = true;
+        cvClearTimers(view);
+    }
+    containersState.view = null;
+}
+
+// An element of this view's challenge (never one of another challenge)
+function cvEl(view, id) {
+    return view.root.querySelector('#' + id);
+}
+
+function cvBind(root) {
+    cvAbandon();
+    root.__containersBound = true;
+    const view = {
+        id: parseInt(root.getAttribute('data-challenge-id'), 10),
+        root: root,
+        start: null,             // the start (Fetch or Restart) in progress
+        timers: {},
+        extendExhausted: false,  // the Extend button stays disabled
+        closed: false
+    };
+    containersState.view = view;
+    return view;
+}
+
+// The view of challenge_id if it is the one on screen; binds the challenge's
+// root when nothing is bound yet (inline template script, injected UI).
+function cvViewFor(challenge_id) {
+    const id = parseInt(challenge_id, 10);
+    const current = containersState.view;
+    if (cvLive(current) && current.id === id) {
+        return current;
+    }
+    const roots = document.querySelectorAll('.deployment-actions[data-challenge-id]');
+    for (let i = 0; i < roots.length; i++) {
+        const root = roots[i];
+        if (!root.__containersBound && parseInt(root.getAttribute('data-challenge-id'), 10) === id
+                && cvExpectedId() === id) {
+            return cvBind(root);
+        }
+    }
+    return null;
+}
+
+// Id of the challenge CTFd is showing (null while it is still loading it)
+function cvExpectedId() {
+    const c = window.CTFd && CTFd._internal && CTFd._internal.challenge;
+    const id = c && c.data ? parseInt(c.data.id, 10) : NaN;
+    return Number.isInteger(id) ? id : null;
+}
+
+function clearExpiryTicker(view) {
+    if (view && view.timers.ticker) {
+        clearInterval(view.timers.ticker);
+        view.timers.ticker = null;
     }
 }
 
-function attachExpiryTicker(challenge_id, timestampMs, expiryElement) {
-    clearExpiryTicker();
-    expiryResyncTriggered = false;
+function attachExpiryTicker(view, timestampMs, expiryElement) {
+    clearExpiryTicker(view);
+    let resynced = false;
 
     const tick = function () {
+        if (!cvLive(view)) {
+            clearExpiryTicker(view);
+            return;
+        }
         expiryElement.textContent = formatExpiry(timestampMs);
 
         if (Date.now() >= timestampMs) {
-            hideChallengeUpdate();
-            toggleChallengeCreate();
-            clearExpiryTicker();
+            hideChallengeUpdate(view);
+            toggleChallengeCreate(view);
+            clearExpiryTicker(view);
 
             // Re-fetch immediately so UI and server state reconcile at expiry boundary.
-            if (!expiryResyncTriggered) {
-                expiryResyncTriggered = true;
-                view_container_info(challenge_id);
+            if (!resynced) {
+                resynced = true;
+                loadInfo(view, 'refresh');
             }
         }
     };
 
     tick();
-    expiryTickerInterval = setInterval(tick, 1000);
+    view.timers.ticker = setInterval(tick, 1000);
 }
-
-// Set when the instance has no renewal left: the Extend button stays disabled
-var extendExhausted = false;
 
 // "Extend Time" -> "Extend +10m (2 left)" once the server says how long a
 // renewal is and how many are left (the challenge's own limit or the global one)
-function setExtendLabel(minutes, left) {
+function setExtendLabel(view, minutes, left) {
     const n = parseInt(minutes, 10);
     const remaining = parseInt(left, 10);
-    const btn = document.getElementById("extend-chal");
+    const btn = cvEl(view, "extend-chal");
     if (!btn) return;
     const label = btn.querySelector('small') || btn;
-    extendExhausted = Number.isInteger(remaining) && remaining < 1;
-    if (extendExhausted) {
+    view.extendExhausted = Number.isInteger(remaining) && remaining < 1;
+    if (view.extendExhausted) {
         label.textContent = ' No extensions left ';
         btn.disabled = true;
         return;
@@ -100,27 +176,27 @@ function setExtendLabel(minutes, left) {
     label.textContent = ' Extend +' + n + 'm' + (Number.isInteger(remaining) ? ' (' + remaining + ' left)' : '') + ' ';
 }
 
-function resetAlert() {
-    let alert = document.getElementById("deployment-info");
+function setButtonsDisabled(view, disabled) {
+    ["create-chal", "extend-chal", "terminate-chal", "restart-chal"].forEach(function (id) {
+        const btn = cvEl(view, id);
+        if (btn) {
+            btn.disabled = disabled || (id === "extend-chal" && view.extendExhausted);
+        }
+    });
+}
+
+function resetAlert(view) {
+    const alert = cvEl(view, "deployment-info");
     alert.innerHTML = '<div class="spinner-border text-primary" role="status"><span class="visually-hidden">Loading...</span></div>';
     alert.classList.remove("alert-danger");
 
     // Disable buttons while loading
-    document.getElementById("create-chal").disabled = true;
-    document.getElementById("extend-chal").disabled = true;
-    document.getElementById("terminate-chal").disabled = true;
-    const restartBtnReset = document.getElementById("restart-chal");
-    if (restartBtnReset) restartBtnReset.disabled = true;
-
+    setButtonsDisabled(view, true);
     return alert;
 }
 
-function enableButtons() {
-    document.getElementById("create-chal").disabled = false;
-    document.getElementById("extend-chal").disabled = extendExhausted;
-    document.getElementById("terminate-chal").disabled = false;
-    const restartBtnEnable = document.getElementById("restart-chal");
-    if (restartBtnEnable) restartBtnEnable.disabled = false;
+function enableButtons(view) {
+    setButtonsDisabled(view, false);
 }
 
 function notifyBoard() {
@@ -128,38 +204,29 @@ function notifyBoard() {
     document.dispatchEvent(new CustomEvent('containers:changed'));
 }
 
-function toggleChallengeCreate() {
-    const btn = document.getElementById("create-chal");
-    if (btn) {
-        btn.classList.remove('d-none');
-    }
+function showButtons(view, ids, visible) {
+    ids.forEach(function (id) {
+        const btn = cvEl(view, id);
+        if (btn) btn.classList.toggle('d-none', !visible);
+    });
+}
+
+function toggleChallengeCreate(view) {
+    showButtons(view, ["create-chal"], true);
     notifyBoard();
 }
 
-function hideChallengeCreate() {
-    const btn = document.getElementById("create-chal");
-    if (btn) {
-        btn.classList.add('d-none');
-    }
+function hideChallengeCreate(view) {
+    showButtons(view, ["create-chal"], false);
 }
 
-function toggleChallengeUpdate() {
-    const extendBtn = document.getElementById("extend-chal");
-    const restartBtn = document.getElementById("restart-chal");
-    const terminateBtn = document.getElementById("terminate-chal");
-    if (extendBtn) extendBtn.classList.remove('d-none');
-    if (restartBtn) restartBtn.classList.remove('d-none');
-    if (terminateBtn) terminateBtn.classList.remove('d-none');
+function toggleChallengeUpdate(view) {
+    showButtons(view, ["extend-chal", "restart-chal", "terminate-chal"], true);
     notifyBoard();
 }
 
-function hideChallengeUpdate() {
-    const extendBtn = document.getElementById("extend-chal");
-    const restartBtn = document.getElementById("restart-chal");
-    const terminateBtn = document.getElementById("terminate-chal");
-    if (extendBtn) extendBtn.classList.add('d-none');
-    if (restartBtn) restartBtn.classList.add('d-none');
-    if (terminateBtn) terminateBtn.classList.add('d-none');
+function hideChallengeUpdate(view) {
+    showButtons(view, ["extend-chal", "restart-chal", "terminate-chal"], false);
 }
 
 function calculateExpiry(date) {
@@ -179,46 +246,33 @@ function formatExpiry(timestampMs) {
     }
 }
 
-function createChallengeLinkElement(data, parent) {
-    parent.innerHTML = "";
+// An instance that is still starting (another tab started it) is asked
+// for again every 2 s, for up to two minutes.
+var PROVISIONING_POLL_MS = 2000;
+var PROVISIONING_POLL_MAX = 60;
 
-    let expires = document.createElement('span');
-    expires.textContent = formatExpiry(data.expires_at);
-    parent.append(expires, document.createElement('br'));
-
-    if (data.connect == "tcp") {
-        let codeElement = document.createElement('code');
-        codeElement.textContent = 'nc ' + data.hostname + " " + data.port;
-        parent.append(codeElement);
-    } else {
-        let link = document.createElement('a');
-        link.href = 'http://' + data.hostname + ":" + data.port;
-        link.textContent = 'http://' + data.hostname + ":" + data.port;
-        link.target = '_blank';
-        parent.append(link);
-    }
-}
-
-function view_container_info(challenge_id, quiet) {
-    // console.log("[Container] Fetching info for challenge", challenge_id);
-    // quiet (the first look when the challenge opens): no loading indicator and
-    // the Fetch button is there at once; the answer then replaces it if this
-    // challenge already has an instance.
-    let alert;
-    if (quiet) {
-        alert = document.getElementById("deployment-info");
+// The instance state of a view's challenge.
+// mode "open": the first look when the challenge opens - no loading
+//   indicator, the Fetch button is there at once and the answer replaces it
+//   if this challenge already has an instance;
+// mode "refresh": loading indicator first; mode "poll": no change until the
+//   answer.
+function loadInfo(view, mode, polls) {
+    const alert = cvEl(view, "deployment-info");
+    if (mode === "open") {
         alert.textContent = "";
         alert.classList.remove("alert-danger");
-        const createBtn = document.getElementById("create-chal");
+        const createBtn = cvEl(view, "create-chal");
         if (createBtn) {
             createBtn.classList.remove('d-none');
             createBtn.disabled = false;
         }
-    } else {
-        alert = resetAlert();
+    } else if (mode === "refresh") {
+        resetAlert(view);
     }
+    const quiet = mode !== "refresh";
 
-    fetch("/api/v1/containers/info/" + challenge_id, {
+    fetch("/api/v1/containers/info/" + view.id, {
         method: "GET",
         headers: {
             "Accept": "application/json",
@@ -227,51 +281,73 @@ function view_container_info(challenge_id, quiet) {
     })
         .then(response => response.json())
         .then(data => {
-            // console.log("[Container] Info response:", data);
-            if (quiet && startPendingHere()) {
-                return; // the player already pressed Fetch: its answer wins
+            if (!cvLive(view) || (quiet && view.start)) {
+                return; // another challenge is on screen, or a start's answer wins
             }
             alert.textContent = ""; // Remove spinner
+            alert.classList.remove("alert-danger");
 
             if (data.status == "not_found") {
-                clearExpiryTicker();
+                clearExpiryTicker(view);
                 alert.textContent = "No active instance. Click 'Fetch Instance' to start.";
-                hideChallengeUpdate();
-                toggleChallengeCreate();
-            } else if (data.status == "running" || data.status == "provisioning") {
+                hideChallengeUpdate(view);
+                toggleChallengeCreate(view);
+            } else if (data.status == "provisioning") {
+                // Started from another tab and not ready yet: ask again
+                clearExpiryTicker(view);
+                alert.textContent = "Starting...";
+                hideChallengeUpdate(view);
+                hideChallengeCreate(view);
+                const n = (polls || 0) + 1;
+                if (n <= PROVISIONING_POLL_MAX) {
+                    view.timers.poll = setTimeout(function () {
+                        if (cvLive(view)) loadInfo(view, "poll", n);
+                    }, PROVISIONING_POLL_MS);
+                } else {
+                    toggleChallengeCreate(view);
+                }
+            } else if (data.status == "running") {
                 // Show connection info
                 let expires = document.createElement('span');
                 expires.id = "deployment-expiry";
                 alert.append(expires, document.createElement('br'));
-                attachExpiryTicker(challenge_id, data.expires_at, expires);
+                attachExpiryTicker(view, data.expires_at, expires);
 
                 // Display connection info based on type
                 renderConnectionInfo(data.connection, alert);
-                setExtendLabel(data.renew_minutes, data.renewals_left);
-                hideChallengeCreate();
-                toggleChallengeUpdate();
+                setExtendLabel(view, data.renew_minutes, data.renewals_left);
+                hideChallengeCreate(view);
+                toggleChallengeUpdate(view);
             } else {
-                clearExpiryTicker();
+                clearExpiryTicker(view);
                 alert.textContent = data.error || "Unknown status";
                 alert.classList.add("alert-danger");
-                hideChallengeUpdate();
-                toggleChallengeCreate();
+                hideChallengeUpdate(view);
+                toggleChallengeCreate(view);
             }
         })
         .catch(error => {
             console.error("[Container] Fetch error:", error);
-            if (quiet && startPendingHere()) {
+            if (!cvLive(view) || (quiet && view.start)) {
                 return;
             }
             alert.textContent = "Error fetching container info.";
             alert.classList.add("alert-danger");
-            toggleChallengeCreate();
+            toggleChallengeCreate(view);
         })
         .finally(function () {
-            if (!(quiet && startPendingHere())) {
-                enableButtons();
+            if (cvLive(view) && !view.start) {
+                enableButtons(view);
             }
         });
+}
+
+// Public entry point (also called by the template's inline script)
+function view_container_info(challenge_id, quiet) {
+    const view = cvViewFor(challenge_id);
+    if (view) {
+        loadInfo(view, quiet ? "open" : "refresh");
+    }
 }
 
 // While the platform is busy starting other instances it answers 503 with
@@ -294,57 +370,45 @@ function queueRetryDelayMs(response) {
     return Math.round((seconds + Math.random() * 2) * 1000);
 }
 
-function showInstance(challenge_id, data, alert) {
+function showInstance(view, data, alert) {
     alert.textContent = "";
     if (data.error || !data.connection || !data.expires_at) {
         alert.textContent = data.error || "Invalid server response. Please try again.";
         alert.classList.add("alert-danger");
-        toggleChallengeCreate();
+        toggleChallengeCreate(view);
         return;
     }
     let expires = document.createElement('span');
     expires.id = "deployment-expiry";
     alert.append(expires, document.createElement('br'));
-    attachExpiryTicker(challenge_id, data.expires_at, expires);
+    attachExpiryTicker(view, data.expires_at, expires);
 
     // Display connection info based on type
     renderConnectionInfo(data.connection, alert);
-    setExtendLabel(data.renew_minutes, data.renewals_left);
-    hideChallengeCreate();
-    toggleChallengeUpdate();
+    setExtendLabel(view, data.renew_minutes, data.renewals_left);
+    hideChallengeCreate(view);
+    toggleChallengeUpdate(view);
 }
 
 // POST to url; on a "busy" answer wait in the queue and ask /request again.
-function beginStart(challenge_id, url, fallbackMessage) {
-    if (currentStart && currentStart.timer) {
-        clearTimeout(currentStart.timer); // a wait for a challenge no longer on screen
-    }
-    const alert = resetAlert();
-    const start = { alert: alert, timer: null };
-    currentStart = start;
+function beginStart(view, url, fallbackMessage) {
+    clearTimeout(view.timers.queue);
+    const alert = resetAlert(view);
+    const start = {};
+    view.start = start;
     const deadline = Date.now() + QUEUE_MAX_WAIT_MS;
 
-    function done() {
-        if (currentStart === start) {
-            currentStart = null;
-        }
-    }
-
     function finish() {
-        done();
-        enableButtons();
+        if (view.start === start) {
+            view.start = null;
+        }
+        enableButtons(view);
     }
 
     function stillWanted() {
-        // false once the challenge was closed or another start replaced this one
-        if (currentStart !== start) {
-            return false;
-        }
-        if (!alert.isConnected) {
-            done();
-            return false;
-        }
-        return true;
+        // false once the challenge was closed, another one opened, or
+        // another start replaced this one
+        return cvLive(view) && view.start === start;
     }
 
     function attempt(attemptUrl) {
@@ -355,7 +419,7 @@ function beginStart(challenge_id, url, fallbackMessage) {
                 "Accept": "application/json",
                 "CSRF-Token": init.csrfNonce
             },
-            body: JSON.stringify({ challenge_id: challenge_id })
+            body: JSON.stringify({ challenge_id: view.id })
         })
             .then(async response => {
                 let data = {};
@@ -373,12 +437,12 @@ function beginStart(challenge_id, url, fallbackMessage) {
                     if (Date.now() + delay <= deadline) {
                         alert.classList.remove("alert-danger");
                         alert.textContent = "Starting... you are in the queue";
-                        hideChallengeUpdate();
-                        hideChallengeCreate();
+                        hideChallengeUpdate(view);
+                        hideChallengeCreate(view);
                         // A restart has already stopped the old instance:
                         // the queue continues with a plain start
-                        start.timer = setTimeout(function () {
-                            start.timer = null;
+                        view.timers.queue = setTimeout(function () {
+                            view.timers.queue = null;
                             if (stillWanted()) {
                                 attempt("/api/v1/containers/request");
                             }
@@ -388,7 +452,7 @@ function beginStart(challenge_id, url, fallbackMessage) {
                     alert.textContent = "The platform is still busy starting other instances. " +
                         "Please try again in a minute.";
                     alert.classList.add("alert-danger");
-                    toggleChallengeCreate();
+                    toggleChallengeCreate(view);
                     finish();
                     return;
                 }
@@ -400,12 +464,13 @@ function beginStart(challenge_id, url, fallbackMessage) {
                     }
                     alert.textContent = message || fallbackMessage;
                     alert.classList.add("alert-danger");
-                    toggleChallengeCreate();
+                    hideChallengeUpdate(view);
+                    toggleChallengeCreate(view);
                     finish();
                     return;
                 }
 
-                showInstance(challenge_id, data, alert);
+                showInstance(view, data, alert);
                 finish();
             })
             .catch(error => {
@@ -415,7 +480,7 @@ function beginStart(challenge_id, url, fallbackMessage) {
                 }
                 alert.textContent = fallbackMessage;
                 alert.classList.add("alert-danger");
-                toggleChallengeCreate();
+                toggleChallengeCreate(view);
                 finish();
             });
     }
@@ -424,14 +489,19 @@ function beginStart(challenge_id, url, fallbackMessage) {
 }
 
 function container_request(challenge_id) {
-    if (startPendingHere()) {
+    const view = cvViewFor(challenge_id);
+    if (!view || view.start) {
         return;
     }
-    beginStart(challenge_id, "/api/v1/containers/request", "Error requesting container.");
+    beginStart(view, "/api/v1/containers/request", "Error requesting container.");
 }
 
 function container_renew(challenge_id) {
-    let alert = resetAlert();
+    const view = cvViewFor(challenge_id);
+    if (!view) {
+        return;
+    }
+    const alert = resetAlert(view);
 
     fetch("/api/v1/containers/renew", {
         method: "POST",
@@ -440,29 +510,37 @@ function container_renew(challenge_id) {
             "Accept": "application/json",
             "CSRF-Token": init.csrfNonce
         },
-        body: JSON.stringify({ challenge_id: challenge_id })
+        body: JSON.stringify({ challenge_id: view.id })
     })
         .then(response => response.json())
         .then(data => {
+            if (!cvLive(view)) return;
             alert.textContent = ""; // Remove spinner
             if (data.error) {
                 alert.textContent = data.error;
                 alert.classList.add("alert-danger");
             } else {
                 // Fetch updated info
-                view_container_info(challenge_id);
+                loadInfo(view, "refresh");
             }
         })
         .catch(error => {
+            console.error("Fetch error:", error);
+            if (!cvLive(view)) return;
             alert.textContent = "Error renewing container.";
             alert.classList.add("alert-danger");
-            console.error("Fetch error:", error);
         })
-        .finally(enableButtons);
+        .finally(function () {
+            if (cvLive(view)) enableButtons(view);
+        });
 }
 
 function container_stop(challenge_id) {
-    let alert = resetAlert();
+    const view = cvViewFor(challenge_id);
+    if (!view) {
+        return;
+    }
+    const alert = resetAlert(view);
 
     fetch("/api/v1/containers/stop", {
         method: "POST",
@@ -471,175 +549,174 @@ function container_stop(challenge_id) {
             "Accept": "application/json",
             "CSRF-Token": init.csrfNonce
         },
-        body: JSON.stringify({ challenge_id: challenge_id })
+        body: JSON.stringify({ challenge_id: view.id })
     })
         .then(response => response.json())
         .then(data => {
+            if (!cvLive(view)) return;
             alert.textContent = ""; // Remove spinner
             if (data.error) {
                 alert.textContent = data.error;
                 alert.classList.add("alert-danger");
             } else {
-                clearExpiryTicker();
+                clearExpiryTicker(view);
                 alert.textContent = "Instance terminated successfully.";
-                hideChallengeUpdate();
-                toggleChallengeCreate();
+                hideChallengeUpdate(view);
+                toggleChallengeCreate(view);
             }
         })
         .catch(error => {
             console.error("[Container] Stop error:", error);
+            if (!cvLive(view)) return;
             alert.textContent = "Error stopping container.";
             alert.classList.add("alert-danger");
         })
-        .finally(enableButtons);
+        .finally(function () {
+            if (cvLive(view)) enableButtons(view);
+        });
 }
 
 function container_restart(challenge_id) {
-    if (startPendingHere()) {
+    const view = cvViewFor(challenge_id);
+    if (!view || view.start) {
         return;
     }
-    beginStart(challenge_id, "/api/v1/containers/restart", "Error restarting container.");
+    beginStart(view, "/api/v1/containers/restart", "Error restarting container.");
 }
 
-// Initialize: Inject UI elements if template doesn't load
-(function () {
-    // console.log("[Container] Initializing - checking for template render");
+// Without the plugin's template (a theme that has no connection_info block):
+// build the controls into the challenge window of the challenge CTFd opens.
+function cvInjectUi(challengeId) {
+    const challengeWindow = document.getElementById('challenge-window');
+    const body = challengeWindow ? challengeWindow.querySelector('.modal-body') : null;
+    const idInput = challengeWindow ? challengeWindow.querySelector('#challenge-id') : null;
+    if (!body || (idInput && parseInt(idInput.value, 10) !== challengeId)
+            || body.querySelector('.deployment-actions')) {
+        return null; // not this challenge's window (yet), or it has the controls
+    }
+    const containerDiv = document.createElement('div');
+    containerDiv.className = 'mb-3 text-center deployment-actions deployment-actions-injected';
+    containerDiv.setAttribute('data-challenge-id', String(challengeId));
+    // challengeId is an integer (checked above): the only value in the handlers
+    containerDiv.innerHTML = `
+        <div class="alert alert-primary" id="deployment-info"></div>
+        <span>
+            <button onclick="container_request(${challengeId})" class="btn btn-primary" id="create-chal">
+                <small style="color: white"> Fetch Instance </small>
+            </button>
+            <button onclick="container_renew(${challengeId})" class="btn btn-info d-none" id="extend-chal">
+                <small style="color: white"> Extend Time </small>
+            </button>
+            <button onclick="container_restart(${challengeId})" class="btn btn-warning d-none" id="restart-chal">
+                <small style="color: white"> Restart </small>
+            </button>
+            <button onclick="container_stop(${challengeId})" class="btn btn-danger d-none" id="terminate-chal">
+                <small style="color: white"> Terminate </small>
+            </button>
+        </span>
+    `;
+    const descSection = body.querySelector('.challenge-desc');
+    if (descSection) {
+        descSection.after(containerDiv);
+    } else {
+        body.insertBefore(containerDiv, body.firstChild);
+    }
+    return containerDiv;
+}
 
-    let checkCount = 0;
-    const maxChecks = 20;
+// Wait for the HTML of the challenge CTFd is opening, then show its state.
+// The previous challenge's HTML is still in the page when this script runs:
+// only a root of the expected challenge that no view used yet counts. If the
+// window kept the same HTML (the same challenge re-rendered identically),
+// its root is used again after a short wait.
+function cvWatch() {
+    const state = containersState;
+    if (state.watcher) {
+        state.watcher.disconnect();
+        state.watcher = null;
+    }
+    clearTimeout(state.watchTimer);
+    const started = Date.now();
 
-    function checkAndInject() {
-        checkCount++;
-        // console.log(`[Container] Check #${checkCount}: Looking for deployment-actions or challenge window`);
-
-        // First check if our template loaded
-        let deploymentDiv = document.querySelector('.deployment-actions');
-        if (deploymentDiv) {
-            const challengeId = deploymentDiv.getAttribute('data-challenge-id');
-            if (challengeId) {
-                // console.log("[Container] Template loaded! Challenge ID:", challengeId);
-                view_container_info(parseInt(challengeId), true);
-                return true;
-            }
+    function stop() {
+        if (state.watcher) {
+            state.watcher.disconnect();
+            state.watcher = null;
         }
-
-        // If template didn't load, inject UI manually
-        const challengeWindow = document.getElementById('challenge-window');
-        const challengeBody = challengeWindow ? challengeWindow.querySelector('.modal-body') : null;
-
-        if (challengeBody && !document.querySelector('.deployment-actions-injected')) {
-            // console.log("[Container] Template NOT loaded, injecting UI manually");
-
-            // Try multiple ways to get challenge ID
-            let challengeId = null;
-
-            // Method 1: From window.challenge
-            if (window.challenge?.data?.id) {
-                challengeId = window.challenge.data.id;
-                // console.log("[Container] Got challenge ID from window.challenge:", challengeId);
-            }
-
-            // Method 2: From CTFd internal store
-            if (!challengeId && window.CTFd?._internal?.challenge?.data?.id) {
-                challengeId = window.CTFd._internal.challenge.data.id;
-                // console.log("[Container] Got challenge ID from CTFd._internal:", challengeId);
-            }
-
-            // Method 3: From challenge-id input field
-            if (!challengeId) {
-                const challengeIdInput = document.getElementById('challenge-id');
-                if (challengeIdInput) {
-                    challengeId = parseInt(challengeIdInput.value);
-                    // console.log("[Container] Got challenge ID from input field:", challengeId);
-                }
-            }
-
-            // Method 4: From modal title or data attributes
-            if (!challengeId && challengeWindow) {
-                const titleElement = challengeWindow.querySelector('[data-challenge-id]');
-                if (titleElement) {
-                    challengeId = parseInt(titleElement.getAttribute('data-challenge-id'));
-                    // console.log("[Container] Got challenge ID from data attribute:", challengeId);
-                }
-            }
-
-            if (!challengeId) {
-                console.warn("[Container] Cannot get challenge ID, available data:", {
-                    'window.challenge': window.challenge,
-                    'CTFd._internal.challenge': window.CTFd?._internal?.challenge,
-                    'challenge-id input': document.getElementById('challenge-id')?.value
-                });
-                return false;
-            }
-
-            // console.log("[Container] Using challenge ID:", challengeId);
-
-            // Only ever a number in the generated onclick handlers below
-            challengeId = parseInt(challengeId, 10);
-            if (!Number.isInteger(challengeId)) {
-                return false;
-            }
-
-            // Create container UI
-            const containerDiv = document.createElement('div');
-            containerDiv.className = 'mb-3 text-center deployment-actions-injected';
-            containerDiv.innerHTML = `
-                <div class="alert alert-primary" id="deployment-info"></div>
-                <span>
-                    <button onclick="container_request(${challengeId})" class="btn btn-primary" id="create-chal">
-                        <small style="color: white"> Fetch Instance </small>
-                    </button>
-                    <button onclick="container_renew(${challengeId})" class="btn btn-info d-none" id="extend-chal">
-                        <small style="color: white"> Extend Time </small>
-                    </button>
-                    <button onclick="container_restart(${challengeId})" class="btn btn-warning d-none" id="restart-chal">
-                        <small style="color: white"> Restart </small>
-                    </button>
-                    <button onclick="container_stop(${challengeId})" class="btn btn-danger d-none" id="terminate-chal">
-                        <small style="color: white"> Terminate </small>
-                    </button>
-                </span>
-            `;
-
-            // Insert after challenge description
-            const descSection = challengeBody.querySelector('.challenge-desc');
-            if (descSection) {
-                descSection.after(containerDiv);
-                // console.log("[Container] UI injected, calling view_container_info");
-                view_container_info(challengeId, true);
-                return true;
-            } else {
-                challengeBody.insertBefore(containerDiv, challengeBody.firstChild);
-                // console.log("[Container] UI injected at top, calling view_container_info");
-                view_container_info(challengeId, true);
-                return true;
-            }
-        }
-
-        if (checkCount >= maxChecks) {
-            console.error("[Container] Max checks reached, giving up");
-            return true; // Stop checking
-        }
-
-        return false;
+        clearTimeout(state.watchTimer);
     }
 
-    // Try immediately
-    if (checkAndInject()) return;
-
-    // Watch for changes
-    const observer = new MutationObserver(function (mutations) {
-        if (checkAndInject()) {
-            observer.disconnect();
+    function check(final) {
+        const expected = cvExpectedId();
+        if (expected === null) {
+            return false; // CTFd has not said which challenge opens yet
         }
-    });
+        const roots = document.querySelectorAll('.deployment-actions[data-challenge-id]');
+        let reuse = null;
+        for (let i = 0; i < roots.length; i++) {
+            const root = roots[i];
+            if (!root.isConnected || parseInt(root.getAttribute('data-challenge-id'), 10) !== expected) {
+                continue;
+            }
+            if (!root.__containersBound) {
+                stop();
+                loadInfo(cvBind(root), "open");
+                return true;
+            }
+            reuse = root;
+        }
+        if (final) {
+            const current = containersState.view;
+            if (reuse && cvLive(current) && current.root === reuse) {
+                stop();
+                return true; // already shown (the template's own script bound it)
+            }
+            const root = reuse || cvInjectUi(expected);
+            if (root) {
+                stop();
+                loadInfo(cvBind(root), "open");
+                return true;
+            }
+        }
+        return false; // not rendered yet: keep watching
+    }
 
-    observer.observe(document.body, {
-        childList: true,
-        subtree: true
+    if (check(false)) return;
+    state.watcher = new MutationObserver(function () {
+        check(false);
     });
+    state.watcher.observe(document.body, { childList: true, subtree: true });
+    // Fallback: the same HTML kept, a theme without the template, or nothing
+    // at all (give up after 15 s)
+    (function later() {
+        state.watchTimer = setTimeout(function () {
+            if (cvExpectedId() !== null && Date.now() - started >= 1500 && check(true)) {
+                return;
+            }
+            if (Date.now() - started < 15000) {
+                later();
+            } else {
+                stop();
+            }
+        }, 300);
+    })();
+}
 
-    // console.log("[Container] MutationObserver started");
+// Initialize: this script runs once per challenge opened
+(function () {
+    // The previous challenge's timers end here; its late answers are ignored
+    cvAbandon();
+    if (!containersState.hooked) {
+        containersState.hooked = true;
+        // Bootstrap's modal events bubble: closing the challenge window
+        // stops what belongs to the challenge that was on screen
+        document.addEventListener('hidden.bs.modal', function (event) {
+            if (event.target && event.target.id === 'challenge-window') {
+                cvAbandon();
+            }
+        });
+    }
+    cvWatch();
 })();
 
 function copyTextToClipboard(text) {

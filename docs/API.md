@@ -31,7 +31,10 @@ Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
 
 Returns the existing instance if one is already running, otherwise creates
 one (subject to the per-account concurrent limit and the global provisioning
-throttle).
+throttle). Starts of one account run one at a time: a request that arrives
+while another start of the same challenge is in progress waits for it and
+gets that instance (`existing`); one for another challenge gets the limit
+message once the first instance runs.
 
 ```json
 {
@@ -77,7 +80,7 @@ Errors (JSON `{"error": "…"}`, the message is meant for the player):
 |--------|------|
 | 404 | Unknown, hidden or not-yet-visible challenge (also for `/restart`, `/renew`, `/info`) |
 | 403 | Prerequisites of the challenge not solved; concurrent-container limit reached (the message names the blocking challenges) |
-| 409 | Challenge already solved (unless *Allow starting a challenge again after it is solved* is on); renewal limit reached (`"Maximum renewals (1) reached"`) |
+| 409 | Challenge already solved (unless *Allow starting a challenge again after it is solved* is on); renewal limit reached (`"Maximum renewals (1) reached"`); the instance was stopped (Terminate, Restart, expiry) before it finished starting: `"code": "stopped"`, nothing of it is left running |
 | 429 | Another start for the same account is in progress (`Retry-After: 3`); rate limit (`"code": "rate_limited"`, `Retry-After` = seconds left in the window) |
 | 503 | Global provisioning throttle saturated: `"code": "busy"`, `Retry-After: 3` — ask again then (the challenge page does so by itself for up to two minutes); Docker host unreachable ("The challenge server cannot be reached right now"): `"code": "docker_unavailable"`, `Retry-After: 30` |
 | 400 | Other expected failures (e.g. image missing on the Docker host) |
@@ -102,7 +105,9 @@ default 5 minutes) **on top of the remaining time**, up to `max_renewals`
 Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
 
 Idempotent: returns `{"success": true, "status": "already_stopped"}` when
-there is nothing to stop.
+there is nothing to stop, and `{"success": true}` when another request is
+stopping the instance right now (it is stopped once). Stopping an instance
+that is still starting wins: the start ends with 409 `"code": "stopped"`.
 
 ### `POST /restart` — fresh instance, fresh flag
 Rate limit: 6/min per account. Body: `{"challenge_id": <int>}`

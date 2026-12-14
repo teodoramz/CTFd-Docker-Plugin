@@ -16,11 +16,15 @@ from .docker_service import DockerService
 from .flag_service import FlagService
 from .port_manager import PortManager
 from ..utils.errors import (
-    AlreadySolved, ChallengeUnavailable, ContainerLimitReached,
+    AlreadySolved, ChallengeUnavailable, ContainerError, ContainerLimitReached,
     DockerUnavailable, ProvisioningBusy, RenewalLimitReached, StartInProgress,
+    StoppedDuringStart,
 )
 from ..utils.access import may_start
 from ..utils.caps import split_caps
+from ..utils.lifecycle import (
+    FINAL_STATES, STOP_TAKEOVER_AFTER, STOPPABLE_STATES, LocalLocks, stop_interrupted,
+)
 from ..utils.lifetime import renewals_left
 from ..utils.limits import limit_message, parse_limit
 from ..utils.naming import container_base_name
@@ -28,6 +32,9 @@ from ..utils.ports import endpoint_view, label_slug, ports_map_key
 from ..utils.reconcile import ACTIVE_STATES, MissingTracker, reconcile
 
 logger = logging.getLogger(__name__)
+
+STOPPED_DURING_START = ("This instance was stopped before it finished starting. "
+                        "Start it again if you still need it.")
 
 
 class NonRetryableProvisionError(Exception):
@@ -57,6 +64,8 @@ class ContainerService:
         import threading
         self._provision_lock = threading.Lock()
         self._provisions_in_flight = 0
+        # Per-account start lock inside this worker, used when Redis is unavailable
+        self._local_locks = LocalLocks()
 
     def _acquire_provision_slot(self) -> bool:
         from ..models.config import ContainerConfig
@@ -124,35 +133,49 @@ class ContainerService:
             raise ContainerLimitReached(message)
 
     @contextmanager
-    def _account_start_lock(self, account_id: int, ttl: int = 120, wait: float = 15.0):
+    def _account_start_lock(self, account_id: int, ttl: int = 120, wait: float = 30.0):
         """
-        Serialize instance starts per account (Redis SET NX), so two parallel
-        requests cannot both pass the concurrent-limit check. Without Redis the
-        lock is skipped (single-worker deployments).
+        Serialize instance starts per account, so two parallel requests cannot
+        both pass the existing-instance and concurrent-limit checks: a Redis
+        lock (SET NX) that every worker shares, or, when Redis is unavailable,
+        a lock inside this worker (gevent runs one worker's requests
+        concurrently too). Several workers need Redis.
+
+        The lock is held until the start has finished (running or failed),
+        about the provisioning time; a second start waits up to ``wait``
+        seconds and then answers "start in progress".
         """
         redis = self.port_manager.get_redis_client() if self.port_manager else None
-        if redis is None:
-            yield
-            return
-
         key = f"containers:start_lock:{account_id}"
         token = uuid_module.uuid4().hex
         deadline = time.time() + wait
-        while True:
+        in_progress = StartInProgress(
+            "Another container is being started for your account - "
+            "please try again in a few seconds"
+        )
+
+        while redis is not None:
             try:
                 acquired = redis.set(key, token, nx=True, ex=ttl)
             except Exception as e:
-                logger.warning(f"Start lock unavailable ({e}), continuing without it")
-                yield
-                return
+                logger.warning(f"Start lock unavailable ({e}); using a lock inside this worker")
+                redis = None
+                break
             if acquired:
                 break
             if time.time() >= deadline:
-                raise StartInProgress(
-                    "Another container is being started for your account - "
-                    "please try again in a few seconds"
-                )
+                raise in_progress
             time.sleep(0.25)
+
+        if redis is None:
+            local = self._local_locks.acquire(key, deadline - time.time())
+            if local is None:
+                raise in_progress
+            try:
+                yield
+            finally:
+                self._local_locks.release(local)
+            return
 
         try:
             yield
@@ -164,21 +187,45 @@ class ContainerService:
             except Exception:
                 pass
 
+    @staticmethod
+    def _fresh_read():
+        """
+        End the request's transaction, so the next query starts a new one.
+
+        MariaDB/MySQL (REPEATABLE READ, CTFd's default) answer every read of a
+        transaction from the snapshot taken at its first read; SQLite in WAL
+        mode does the same. A request that read anything before waiting for
+        the start lock would otherwise not see the instance another request
+        (or worker) committed while it waited, and start a second one.
+        """
+        db.session.commit()
+
     def create_instance(self, challenge_id: int, account_id: int, user_id: int,
                         enforce_limit: bool = True) -> ContainerInstance:
         """
-        Create new container instance
-        
+        The account's live instance of the challenge: a new one, or the one
+        that already runs (see start_instance).
+        """
+        instance, _ = self.start_instance(challenge_id, account_id, user_id, enforce_limit)
+        return instance
+
+    def start_instance(self, challenge_id: int, account_id: int, user_id: int,
+                       enforce_limit: bool = True):
+        """
+        Start an instance, or return the live one the account already has
+        for this challenge.
+
         Args:
             challenge_id: Challenge ID
             account_id: Team ID (team mode) or User ID (user mode)
             user_id: Actual user ID creating container
             enforce_limit: apply the per-account concurrent-instance limit
                 (every player path does; the admin dry run does not)
-        
+
         Returns:
-            ContainerInstance object
-        
+            (ContainerInstance, created): created is False when an instance
+            that already ran (or another request just started) is returned
+
         Raises:
             ContainerError subclasses for expected refusals, Exception otherwise
         """
@@ -186,7 +233,7 @@ class ContainerService:
         challenge = ContainerChallenge.query.get(challenge_id)
         if not challenge:
             raise ChallengeUnavailable("Challenge not found")
-        
+
         # 2. Check if already solved (prevent creating instance after solve)
         self.check_can_start(challenge, account_id)
 
@@ -197,11 +244,15 @@ class ContainerService:
             raise self.docker.unavailable_error()
 
         with self._account_start_lock(account_id):
+            # Everything below must see the starts that finished while this
+            # request waited for the lock: read from a new transaction
+            self._fresh_read()
+
             # 3. Already has a live instance of this challenge -> reuse it
             existing = self.get_active_instance(challenge_id, account_id)
             if existing:
                 logger.info(f"Account {account_id} already has an active instance for challenge {challenge_id}")
-                return existing
+                return existing, False
 
             # 4. Per-account concurrent limit, checked under the account lock
             if enforce_limit:
@@ -214,9 +265,77 @@ class ContainerService:
                     "please try again in a few seconds"
                 )
             try:
-                return self._create_instance_inner(challenge_id, account_id, user_id, challenge)
+                return self._create_instance_inner(challenge_id, account_id, user_id, challenge), True
             finally:
                 self._release_provision_slot()
+
+    # ------------------------------------------------------------------
+    # Status changes (rules: utils/lifecycle.py)
+
+    def _set_status(self, instance: ContainerInstance, from_states, to_state, condition=None, **values) -> bool:
+        """
+        Compare-and-set: UPDATE the row to ``to_state`` (plus ``values``) only
+        while its status is one of ``from_states``. True when this call made
+        the change. The database evaluates the condition on the latest
+        committed row under a row lock, whatever this request read before,
+        so of two requests or workers acting at once exactly one wins.
+        Commits, then reloads the instance from the database.
+        """
+        values['status'] = to_state
+        query = ContainerInstance.query.filter(
+            ContainerInstance.id == instance.id,
+            ContainerInstance.status.in_(tuple(from_states)),
+        )
+        if condition is not None:
+            query = query.filter(condition)
+        try:
+            changed = query.update(values, synchronize_session=False)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        self._reload(instance)
+        return changed == 1
+
+    @staticmethod
+    def _reload(instance: ContainerInstance):
+        """Read the row again (a new transaction: commit came first)."""
+        try:
+            db.session.refresh(instance)
+        except Exception:
+            # Deleted meanwhile (admin delete): keep the loaded values
+            pass
+
+    @staticmethod
+    def _still_provisioning(instance: ContainerInstance) -> bool:
+        """Is the row still 'provisioning'? (fresh read: no stop arrived)"""
+        db.session.commit()
+        status = db.session.query(ContainerInstance.status).filter(
+            ContainerInstance.id == instance.id).scalar()
+        return status == 'provisioning'
+
+    def _discard_container(self, container_id):
+        """Remove a container a failed or stopped start created (best effort)."""
+        if not container_id:
+            return
+        try:
+            if not self.docker.stop_container(container_id):
+                logger.warning(f"Could not remove container {container_id[:12]} of a start that did "
+                               f"not finish; the reconcile job removes it")
+        except Exception as e:
+            logger.warning(f"Could not remove container {container_id[:12]}: {e}")
+
+    def _mark_failed(self, instance: ContainerInstance, error) -> bool:
+        """
+        'error' for a start that failed - unless a stop claimed the instance
+        meanwhile (then the stop's outcome stands). True when marked.
+        """
+        try:
+            return self._set_status(instance, ('pending', 'provisioning'), 'error',
+                                    extra_data={'error': str(error)})
+        except Exception as e:
+            logger.error(f"Could not mark instance {instance.uuid} failed: {e}")
+            return False
 
     def _create_instance_inner(self, challenge_id: int, account_id: int, user_id: int, challenge) -> ContainerInstance:
         """Body of create_instance, executed while holding a provision slot"""
@@ -272,34 +391,38 @@ class ContainerService:
         )
         
         db.session.commit()
-        
-        # 8. Provision container (async)
+
+        # 8. Provision container
         try:
             self._provision_container(instance, challenge, flag_plaintext)
+        except ContainerError:
+            raise
         except Exception as e:
             logger.error(f"Failed to provision container: {e}")
-            instance.status = 'error'
-            instance.extra_data = {'error': str(e)}
-            db.session.commit()
+            self._mark_failed(instance, e)
             raise
-        
+
         return instance
-    
+
     def _provision_container(self, instance: ContainerInstance, challenge: ContainerChallenge, flag: str):
         """
         Provision Docker container
-        
+
+        The instance becomes 'running' only if it is still 'provisioning' by
+        then: a stop that arrived during the start wins, and the start removes
+        the container and ports it created (StoppedDuringStart).
+
         Args:
             instance: ContainerInstance object
             challenge: ContainerChallenge object
             flag: Plain text flag
         """
         import uuid as uuid_module
-        
-        # Update status
-        instance.status = 'provisioning'
-        db.session.commit()
-        
+
+        # Update status (a stop may already have claimed the new row)
+        if not self._set_status(instance, ('pending',), 'provisioning'):
+            raise StoppedDuringStart(STOPPED_DURING_START)
+
         try:
             # Multi-container (compose) challenges take a dedicated path
             if challenge.is_compose():
@@ -332,7 +455,12 @@ class ContainerService:
             
             for attempt in range(max_retries):
                 allocated = []
+                container_id = None
                 try:
+                    # A stop that arrived during a failed attempt ends the start
+                    if attempt > 0 and not self._still_provisioning(instance):
+                        raise StoppedDuringStart(STOPPED_DURING_START)
+
                     # 1. Allocate host ports for the published endpoints
                     if published:
                         allocated = self.port_manager.allocate_ports(len(published))
@@ -442,11 +570,12 @@ class ContainerService:
                         read_only=read_only,
                         tmpfs=tmpfs
                     )
-                    
+                    container_id = result['container_id']
+
                     # Verify the container actually stays up before exposing
                     # connection info to the user. A container that dies right
                     # away (bad command/entrypoint) fails here with its logs.
-                    ok, detail = self.docker.verify_container_startup(result['container_id'])
+                    ok, detail = self.docker.verify_container_startup(container_id)
                     if not ok:
                         raise NonRetryableProvisionError(
                             f"Container failed to start: {detail}"
@@ -454,9 +583,6 @@ class ContainerService:
 
                     # 5. Update instance: endpoints are built once, here, in
                     # admin order (a list: JSON objects lose key order)
-                    instance.container_id = result['container_id']
-                    instance.connection_port = host_port
-                    instance.connection_ports = ports_map
                     endpoint_views = []
                     for e in endpoints:
                         if e in routed:
@@ -466,97 +592,117 @@ class ContainerService:
                             endpoint_views.append(endpoint_view(
                                 e, connection_host, ports_map[ports_map_key(e)], ssh_username))
 
-                    instance.connection_host = connection_host if published else full_hostname
-                    instance.connection_info = {
+                    connection_info = {
                         'type': challenge.container_connection_type,
                         'info': challenge.container_connection_info,
                         'endpoints': endpoint_views,
                     }
                     if use_subdomain:
                         # Older clients read the routed URLs from here
-                        instance.connection_info.update({
+                        connection_info.update({
                             'type': 'url_list',
                             'subdomain': subdomain,
                             'urls': [{'port': e['port'], 'url': f"https://{routed_hosts[e['label']]}"}
                                      for e in routed],
                         })
-                    
-                    instance.status = 'running'
-                    instance.started_at = datetime.utcnow()
-                    
-                    db.session.commit()
-                    
-                    # 6. Schedule expiration in Redis (for accurate killing)
-                    try:
-                        from .. import redis_expiration_service
-                        if redis_expiration_service:
-                            expires_in_seconds = int((instance.expires_at - datetime.utcnow()).total_seconds())
-                            redis_expiration_service.schedule_expiration(
-                                instance.uuid,
-                                expires_in_seconds
-                            )
-                    except Exception as e:
-                        logger.warning(f"Failed to schedule Redis expiration: {e}")
-                    
-                    logger.info(f"Provisioned container {result['container_id'][:12]} for instance {instance.uuid}")
-                    if use_subdomain:
-                        logger.info(f"Subdomain routing: https://{subdomain}.{subdomain_base_domain}")
-                    
-                    # Audit log
-                    self._create_audit_log(
-                        'instance_started',
-                        instance_id=instance.id,
-                        challenge_id=challenge.id,
-                        account_id=instance.account_id,
-                        details={
-                            'container_id': result['container_id'],
-                            'port': host_port,
-                            'ports': ports_map,
-                            'subdomain': subdomain if use_subdomain else None
-                        }
-                    )
-                    
-                    # The instance row now holds the ports: drop the locks
-                    self.port_manager.release_ports(allocated)
 
-                    # Success: break loop
+                    # Running only if no stop claimed the instance meanwhile;
+                    # otherwise the handler below removes the container
+                    if not self._set_status(
+                            instance, ('provisioning',), 'running',
+                            container_id=container_id,
+                            connection_port=host_port,
+                            connection_ports=ports_map,
+                            connection_host=connection_host if published else full_hostname,
+                            connection_info=connection_info,
+                            started_at=datetime.utcnow()):
+                        raise StoppedDuringStart(STOPPED_DURING_START)
+
+                    # Success: the row owns the container now
                     break
                     
-                except (NonRetryableProvisionError, DockerUnavailable):
-                    # Retrying cannot help (the container itself is broken, or
-                    # the Docker host is gone) - propagate to the outer handler.
+                except (NonRetryableProvisionError, DockerUnavailable, StoppedDuringStart):
+                    # Retrying cannot help (the container itself is broken, the
+                    # Docker host is gone, or the instance was stopped) - undo
+                    # this attempt and propagate to the outer handler.
+                    self._discard_container(container_id)
                     self.port_manager.release_ports(allocated)
                     raise
                 except Exception as e:
-                    # Free this attempt's ports (a retry draws new ones)
+                    # Undo this attempt (a retry draws new ports)
+                    self._discard_container(container_id)
                     self.port_manager.release_ports(allocated)
                     logger.warning(f"Attempt {attempt+1}/{max_retries} failed: {e}")
                     # If this was the last attempt, re-raise the exception
                     if attempt == max_retries - 1:
                         logger.error(f"Error provisioning container after {max_retries} attempts: {e}")
-                        instance.status = 'error'
-                        instance.extra_data = {'error': str(e)}
-                        db.session.commit()
                         raise
-                    
+
                     # Wait before retrying (exponential backoff not really needed here, just jitter)
                     import random
                     time.sleep(0.1 + random.random() * 0.2)
 
-            
+
+        except StoppedDuringStart:
+            logger.info(f"Instance {instance.uuid} was stopped while it was starting; "
+                        f"its container and ports were removed")
+            raise
         except Exception as e:
+            if not self._mark_failed(instance, e):
+                # A stop claimed the instance meanwhile (it may also be why the
+                # start failed, e.g. the reconcile job removed the container
+                # of the stopped instance): the stop's outcome stands.
+                logger.info(f"Instance {instance.uuid} was stopped while it was starting ({e})")
+                raise StoppedDuringStart(STOPPED_DURING_START) from e
+
             logger.error(f"Error provisioning container: {e}")
-            
+
             # Send notification (an unreachable Docker host is reported by the
             # rate-limited infrastructure alert instead, not once per click)
             if self.notification_service and not isinstance(e, DockerUnavailable):
                  self.notification_service.notify_error("Container Provisioning", str(e))
-
-            instance.status = 'error'
-            instance.extra_data = {'error': str(e)}
-            db.session.commit()
             raise
-    
+
+        # The instance runs: nothing below may undo it (failures only log)
+        logger.info(f"Provisioned container {instance.container_id[:12]} for instance {instance.uuid}")
+        if use_subdomain:
+            logger.info(f"Subdomain routing: https://{subdomain}.{subdomain_base_domain}")
+        self._after_start(instance, challenge, allocated, {
+            'container_id': instance.container_id,
+            'port': host_port,
+            'ports': ports_map,
+            'subdomain': subdomain if use_subdomain else None
+        })
+
+    def _after_start(self, instance: ContainerInstance, challenge: ContainerChallenge, allocated, details):
+        """Expiry key, audit entry and port locks of an instance that now runs."""
+        # Schedule expiration in Redis (for accurate killing)
+        try:
+            from .. import redis_expiration_service
+            if redis_expiration_service:
+                expires_in_seconds = int((instance.expires_at - datetime.utcnow()).total_seconds())
+                redis_expiration_service.schedule_expiration(instance.uuid, expires_in_seconds)
+        except Exception as e:
+            logger.warning(f"Failed to schedule Redis expiration: {e}")
+
+        try:
+            self._create_audit_log(
+                'instance_started',
+                instance_id=instance.id,
+                challenge_id=challenge.id,
+                account_id=instance.account_id,
+                details=details,
+            )
+        except Exception as e:
+            db.session.rollback()
+            logger.warning(f"Could not write the start audit entry of {instance.uuid}: {e}")
+
+        # The instance row now holds the ports: drop the locks
+        try:
+            self.port_manager.release_ports(allocated)
+        except Exception as e:
+            logger.warning(f"Could not release port locks {allocated}: {e}")
+
     def _provision_compose(self, instance: ContainerInstance, challenge: ContainerChallenge, flag: str):
         """
         Provision a multi-container (compose) instance:
@@ -644,6 +790,25 @@ class ContainerService:
             if not ok:
                 raise NonRetryableProvisionError(f"Compose service failed to start: {detail}")
 
+            # Running only if no stop claimed the instance meanwhile
+            connection_host = ContainerConfig.get('connection_host', 'localhost')
+            ssh_username = challenge.get_ssh_username()
+            if not self._set_status(
+                    instance, ('provisioning',), 'running',
+                    container_id=entry_container_id,
+                    container_ids=container_ids,
+                    connection_host=connection_host,
+                    connection_port=ports_map[f"{entry['name']}:{entry['ports'][0]}"],
+                    connection_ports=ports_map,
+                    connection_info={
+                        'type': challenge.container_connection_type,
+                        'info': challenge.container_connection_info,
+                        'endpoints': [endpoint_view(e, connection_host, ports_map[ports_map_key(e)], ssh_username)
+                                      for e in endpoints],
+                    },
+                    started_at=datetime.utcnow()):
+                raise StoppedDuringStart(STOPPED_DURING_START)
+
         except Exception:
             # Roll back the partial deployment: containers + network + ports
             for cid in container_ids:
@@ -655,52 +820,16 @@ class ContainerService:
             self.port_manager.release_ports(allocated)
             raise
 
-        # Success: update instance
-        instance.container_id = entry_container_id
-        instance.container_ids = container_ids
-        connection_host = ContainerConfig.get('connection_host', 'localhost')
-        ssh_username = challenge.get_ssh_username()
-        instance.connection_host = connection_host
-        instance.connection_port = ports_map[f"{entry['name']}:{entry['ports'][0]}"]
-        instance.connection_ports = ports_map
-        instance.connection_info = {
-            'type': challenge.container_connection_type,
-            'info': challenge.container_connection_info,
-            'endpoints': [endpoint_view(e, connection_host, ports_map[ports_map_key(e)], ssh_username)
-                          for e in endpoints],
-        }
-        instance.status = 'running'
-        instance.started_at = datetime.utcnow()
-        db.session.commit()
-        self.port_manager.release_ports(allocated)
-
-        # Schedule expiration in Redis (for accurate killing)
-        try:
-            from .. import redis_expiration_service
-            if redis_expiration_service:
-                expires_in_seconds = int((instance.expires_at - datetime.utcnow()).total_seconds())
-                redis_expiration_service.schedule_expiration(instance.uuid, expires_in_seconds)
-        except Exception as e:
-            logger.warning(f"Failed to schedule Redis expiration: {e}")
-
         logger.info(
             f"Provisioned compose instance {instance.uuid} "
             f"({len(container_ids)} services on {network_name})"
         )
-
-        self._create_audit_log(
-            'instance_started',
-            instance_id=instance.id,
-            challenge_id=challenge.id,
-            account_id=instance.account_id,
-            details={
-                'compose': True,
-                'services': [s['name'] for s in services],
-                'ports': ports_map,
-                'network': network_name
-            }
-        )
-        db.session.commit()
+        self._after_start(instance, challenge, allocated, {
+            'compose': True,
+            'services': [s['name'] for s in services],
+            'ports': ports_map,
+            'network': network_name
+        })
 
     @staticmethod
     def _rootfs_options(challenge):
@@ -770,30 +899,54 @@ class ContainerService:
         
         return instance
     
+    def _claim_stop(self, instance: ContainerInstance, now: datetime) -> bool:
+        """
+        Make this request the one that stops the instance: running /
+        provisioning / pending / error -> stopping (stopped_at = when the stop
+        began). A stop that has been 'stopping' for STOP_TAKEOVER_AFTER was
+        interrupted and may be taken over; one in progress never is.
+        """
+        from sqlalchemy import and_, or_
+        if self._set_status(instance, STOPPABLE_STATES, 'stopping', stopped_at=now):
+            return True
+        if not stop_interrupted(instance, now):
+            return False
+        cutoff = now - STOP_TAKEOVER_AFTER
+        return self._set_status(
+            instance, ('stopping',), 'stopping',
+            condition=or_(ContainerInstance.stopped_at <= cutoff,
+                          and_(ContainerInstance.stopped_at.is_(None), ContainerInstance.created_at <= cutoff)),
+            stopped_at=now)
+
     def stop_instance(self, instance: ContainerInstance, user_id: int, reason='manual') -> bool:
         """
         Stop container instance
         
+        Only one stop acts on an instance: the one that claims it (see
+        utils/lifecycle.py). Any other stop of the same instance - a double
+        click, the expiry job, a stop while another one runs - returns True
+        at once without stopping, releasing or logging anything twice. A stop
+        of an instance that is still starting wins: the start removes what it
+        created.
+
         Args:
             instance: ContainerInstance object
             user_id: User stopping the container
             reason: Reason for stopping ('manual', 'expired', 'solved')
         
         Returns:
-            True if successful
+            True if the instance is stopped (or being stopped by another request)
         """
-        active_states = ('running', 'provisioning', 'stopping', 'error')
-        terminal_states = ('stopped', 'solved')
-
-        # Idempotent stop: treat already-terminal instances as success.
-        if instance.status in terminal_states:
-            return True
-        if instance.status not in active_states:
+        if not self._claim_stop(instance, datetime.utcnow()):
+            # Already stopped, or another request is stopping it right now
+            if instance.status in FINAL_STATES or instance.status == 'stopping':
+                return True
+            logger.warning(f"Cannot stop instance {instance.uuid} in state {instance.status}")
             return False
 
-        if instance.status != 'stopping':
-            instance.status = 'stopping'
-            db.session.commit()
+        # The row was read again by the claim: container ids and ports written
+        # by a start that finished first are visible here. A start still in
+        # progress has none yet; it removes its own container and ports.
         
         # Cancel Redis expiration
         try:
@@ -837,28 +990,25 @@ class ContainerService:
                 for int_p, ext_p in instance.connection_ports.items():
                     self.port_manager.release_port(ext_p)
             
-            # Update instance based on reason
-            if reason == 'solved':
-                instance.status = 'solved'
-                instance.solved_at = datetime.utcnow()
-            else:
-                instance.status = 'stopped'
-            
-            instance.stopped_at = datetime.utcnow()
-            
             # Random flags of an instance that stopped unsolved are
             # invalidated, not deleted: a late submission then gets "This
             # flag has expired" instead of "Incorrect", and an old flag
             # passed to another account is still recognised as reuse. A new
             # instance always gets a fresh flag (generate_unique_flag).
+            # Committed together with the final status just below.
             if reason != 'solved':
                 from ..models.flag import ContainerFlag
                 for flag in ContainerFlag.query.filter_by(instance_id=instance.id,
                                                           flag_status='temporary').all():
                     flag.invalidate()
                     logger.info(f"Invalidated temporary flag for instance {instance.uuid}")
-            
-            db.session.commit()
+
+            # Update instance based on reason
+            now = datetime.utcnow()
+            if reason == 'solved':
+                self._set_status(instance, ('stopping',), 'solved', solved_at=now, stopped_at=now)
+            else:
+                self._set_status(instance, ('stopping',), 'stopped', stopped_at=now)
             
             # Audit log
             self._create_audit_log(
@@ -876,9 +1026,11 @@ class ContainerService:
             
         except Exception as e:
             logger.error(f"Error stopping instance: {e}")
-            instance.status = 'error'
-            instance.extra_data = {'error': str(e)}
-            db.session.commit()
+            db.session.rollback()
+            try:
+                self._set_status(instance, ('stopping',), 'error', extra_data={'error': str(e)})
+            except Exception as e2:
+                logger.error(f"Could not mark instance {instance.uuid} failed: {e2}")
             return False
     
     def cleanup_expired_instances(self):
@@ -935,12 +1087,20 @@ class ContainerService:
         Background job: recover instances stuck in transient states
         ('pending', 'stopping'), e.g. after a crash/restart mid-operation.
         These otherwise stay stuck forever and keep their ports reserved.
+
+        A stop is retried only when it began STOP_TAKEOVER_AFTER ago
+        (``stopped_at`` is set when a stop begins; rows from older versions
+        fall back to ``created_at``), never while it is still running.
         """
-        cutoff = datetime.utcnow() - timedelta(minutes=5)
-        stale = ContainerInstance.query.filter(
-            ContainerInstance.status.in_(['pending', 'stopping']),
-            ContainerInstance.created_at < cutoff
-        ).limit(50).all()
+        from sqlalchemy import and_, or_
+        now = datetime.utcnow()
+        cutoff = now - STOP_TAKEOVER_AFTER
+        stale = ContainerInstance.query.filter(or_(
+            and_(ContainerInstance.status == 'pending', ContainerInstance.created_at < cutoff),
+            and_(ContainerInstance.status == 'stopping',
+                 or_(ContainerInstance.stopped_at < cutoff,
+                     and_(ContainerInstance.stopped_at.is_(None), ContainerInstance.created_at < cutoff))),
+        )).limit(50).all()
 
         for instance in stale:
             try:
@@ -949,9 +1109,8 @@ class ContainerService:
                     self.stop_instance(instance, user_id=None, reason='stale')
                 elif instance.is_expired():
                     logger.warning(f"Marking instance {instance.uuid} stuck in 'pending' as error")
-                    instance.status = 'error'
-                    instance.extra_data = {'error': 'stuck in pending state'}
-                    db.session.commit()
+                    self._set_status(instance, ('pending',), 'error',
+                                     extra_data={'error': 'stuck in pending state'})
             except Exception as e:
                 logger.error(f"Failed to recover stale instance {instance.uuid}: {e}")
                 db.session.rollback()

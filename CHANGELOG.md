@@ -1,5 +1,39 @@
 # Changelog
 
+## v2.1.3
+
+### Fixed
+- **Two instances from one account**: two "Fetch Instance" clicks at the
+  same moment (one challenge or two, or two restarts), in one worker or
+  two, could both start an instance. With MariaDB/MySQL the second request
+  kept the snapshot it read before it waited for the account's start lock
+  and did not see the first instance. The checks now run in a new
+  transaction after the lock is taken, and without Redis a lock inside the
+  worker is used. The second request gets the instance the first one
+  started (`existing`), or the limit message for another challenge
+- **Stop while an instance is starting**: Terminate, Restart or an expiry
+  during provisioning answered success and invalidated the flag, then the
+  start marked the instance running anyway (live container, dead flag); an
+  early stop could also let the reconcile job remove the new container and
+  fail the start with an error. Status changes are now compare-and-set
+  updates: a stop claims the instance (`stopping`) and wins, the start
+  then removes the container(s) and ports it created and answers 409
+  `stopped` ("stopped before it finished starting"). Terminate and Restart
+  also act on an instance that is still `pending`
+- **Stops run once**: a second stop of an instance that is being stopped
+  (double click, the expiry job) no longer stops, releases and logs it
+  again, and the stale-stop job retries a stop only when it began more
+  than five minutes ago (it went by the instance's age, so a stop in
+  progress got a second `stale` stop). The flag is invalidated in the same
+  commit as the final status
+- **Challenge window**: closing a challenge while its instance started and
+  opening another one showed Extend/Restart/Terminate (and the late answer)
+  for the wrong challenge, and the previous challenge's expiry timer kept
+  running. Every answer, poll and timer now belongs to the challenge it was
+  made for and is dropped or cancelled once that challenge is closed or
+  another one opens. An instance another tab is still starting shows
+  "Starting..." until it runs
+
 ## v2.1.2
 
 ### Fixed

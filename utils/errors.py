@@ -39,6 +39,16 @@ class StartInProgress(ContainerError):
     retry_after = 3
 
 
+class StoppedDuringStart(ContainerError):
+    """
+    A stop (Terminate, Restart, expiry, admin) reached the instance while it
+    was still starting. The stop wins: the start removes what it created and
+    answers with this instead of a running instance.
+    """
+    status_code = 409
+    code = 'stopped'
+
+
 class ProvisioningBusy(ContainerError):
     """
     The global provisioning throttle is saturated. The challenge page waits

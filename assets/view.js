@@ -39,7 +39,14 @@ function mergeQueryParams(parameters, queryParameters) {
 
 var expiryTickerInterval = null;
 var expiryResyncTriggered = false;
-var containerRequestInFlight = false;
+// The start (Fetch or Restart) the page is waiting for: {alert, timer}
+var currentStart = null;
+
+// True while a start runs, or waits in the queue, for the challenge on
+// screen. A start left behind by a closed challenge does not count.
+function startPendingHere() {
+    return currentStart !== null && currentStart.alert.isConnected;
+}
 
 function clearExpiryTicker() {
     if (expiryTickerInterval) {
@@ -221,7 +228,7 @@ function view_container_info(challenge_id, quiet) {
         .then(response => response.json())
         .then(data => {
             // console.log("[Container] Info response:", data);
-            if (quiet && containerRequestInFlight) {
+            if (quiet && startPendingHere()) {
                 return; // the player already pressed Fetch: its answer wins
             }
             alert.textContent = ""; // Remove spinner
@@ -253,7 +260,7 @@ function view_container_info(challenge_id, quiet) {
         })
         .catch(error => {
             console.error("[Container] Fetch error:", error);
-            if (quiet && containerRequestInFlight) {
+            if (quiet && startPendingHere()) {
                 return;
             }
             alert.textContent = "Error fetching container info.";
@@ -261,80 +268,166 @@ function view_container_info(challenge_id, quiet) {
             toggleChallengeCreate();
         })
         .finally(function () {
-            if (!(quiet && containerRequestInFlight)) {
+            if (!(quiet && startPendingHere())) {
                 enableButtons();
             }
         });
 }
 
-function container_request(challenge_id) {
-    if (containerRequestInFlight) {
+// While the platform is busy starting other instances it answers 503 with
+// code "busy". Fetch Instance then waits in the queue: it asks again after
+// the server's Retry-After (else 3-5 s) for up to two minutes. Any other
+// answer ends the wait.
+var QUEUE_MAX_WAIT_MS = 120000;
+
+function isBusyAnswer(response, data) {
+    return response.status === 503 && data && data.code === "busy";
+}
+
+function queueRetryDelayMs(response) {
+    let seconds = parseFloat(response.headers.get("Retry-After"));
+    if (!Number.isFinite(seconds) || seconds < 1) {
+        seconds = 3;
+    }
+    seconds = Math.min(seconds, 15);
+    // Up to 2 s extra so a class that clicked together does not ask together
+    return Math.round((seconds + Math.random() * 2) * 1000);
+}
+
+function showInstance(challenge_id, data, alert) {
+    alert.textContent = "";
+    if (data.error || !data.connection || !data.expires_at) {
+        alert.textContent = data.error || "Invalid server response. Please try again.";
+        alert.classList.add("alert-danger");
+        toggleChallengeCreate();
         return;
     }
-    containerRequestInFlight = true;
+    let expires = document.createElement('span');
+    expires.id = "deployment-expiry";
+    alert.append(expires, document.createElement('br'));
+    attachExpiryTicker(challenge_id, data.expires_at, expires);
 
-    let alert = resetAlert();
+    // Display connection info based on type
+    renderConnectionInfo(data.connection, alert);
+    setExtendLabel(data.renew_minutes, data.renewals_left);
+    hideChallengeCreate();
+    toggleChallengeUpdate();
+}
 
-    fetch("/api/v1/containers/request", {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "CSRF-Token": init.csrfNonce
-        },
-        body: JSON.stringify({ challenge_id: challenge_id })
-    })
-        .then(async response => {
-            let data = {};
-            try {
-                data = await response.json();
-            } catch (e) {
-                // Some 429 responses may not be JSON; keep data as empty object.
-            }
+// POST to url; on a "busy" answer wait in the queue and ask /request again.
+function beginStart(challenge_id, url, fallbackMessage) {
+    if (currentStart && currentStart.timer) {
+        clearTimeout(currentStart.timer); // a wait for a challenge no longer on screen
+    }
+    const alert = resetAlert();
+    const start = { alert: alert, timer: null };
+    currentStart = start;
+    const deadline = Date.now() + QUEUE_MAX_WAIT_MS;
 
-            if (!response.ok) {
-                let message = data.error || data.message;
-                if (!message && response.status === 429) {
-                    message = "Too many requests. Please wait a few seconds and try again.";
-                }
-                if (!message) {
-                    message = "Error requesting container.";
-                }
-                throw new Error(message);
-            }
+    function done() {
+        if (currentStart === start) {
+            currentStart = null;
+        }
+    }
 
-            return data;
+    function finish() {
+        done();
+        enableButtons();
+    }
+
+    function stillWanted() {
+        // false once the challenge was closed or another start replaced this one
+        if (currentStart !== start) {
+            return false;
+        }
+        if (!alert.isConnected) {
+            done();
+            return false;
+        }
+        return true;
+    }
+
+    function attempt(attemptUrl) {
+        fetch(attemptUrl, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "CSRF-Token": init.csrfNonce
+            },
+            body: JSON.stringify({ challenge_id: challenge_id })
         })
-        .then(data => {
-            alert.textContent = ""; // Remove spinner
-            if (data.error || !data.connection || !data.expires_at) {
-                alert.textContent = data.error || "Invalid server response. Please try again.";
+            .then(async response => {
+                let data = {};
+                try {
+                    data = await response.json();
+                } catch (e) {
+                    // Some 429 responses may not be JSON; keep data as empty object.
+                }
+                if (!stillWanted()) {
+                    return;
+                }
+
+                if (isBusyAnswer(response, data)) {
+                    const delay = queueRetryDelayMs(response);
+                    if (Date.now() + delay <= deadline) {
+                        alert.classList.remove("alert-danger");
+                        alert.textContent = "Starting... you are in the queue";
+                        hideChallengeUpdate();
+                        hideChallengeCreate();
+                        // A restart has already stopped the old instance:
+                        // the queue continues with a plain start
+                        start.timer = setTimeout(function () {
+                            start.timer = null;
+                            if (stillWanted()) {
+                                attempt("/api/v1/containers/request");
+                            }
+                        }, delay);
+                        return;
+                    }
+                    alert.textContent = "The platform is still busy starting other instances. " +
+                        "Please try again in a minute.";
+                    alert.classList.add("alert-danger");
+                    toggleChallengeCreate();
+                    finish();
+                    return;
+                }
+
+                if (!response.ok) {
+                    let message = data.error || data.message;
+                    if (!message && response.status === 429) {
+                        message = "Too many requests. Please wait a few seconds and try again.";
+                    }
+                    alert.textContent = message || fallbackMessage;
+                    alert.classList.add("alert-danger");
+                    toggleChallengeCreate();
+                    finish();
+                    return;
+                }
+
+                showInstance(challenge_id, data, alert);
+                finish();
+            })
+            .catch(error => {
+                console.error("[Container] Request error:", error);
+                if (!stillWanted()) {
+                    return;
+                }
+                alert.textContent = fallbackMessage;
                 alert.classList.add("alert-danger");
                 toggleChallengeCreate();
-            } else {
-                // Show connection info
-                let expires = document.createElement('span');
-                expires.id = "deployment-expiry";
-                alert.append(expires, document.createElement('br'));
-                attachExpiryTicker(challenge_id, data.expires_at, expires);
+                finish();
+            });
+    }
 
-                // Display connection info based on type
-                renderConnectionInfo(data.connection, alert);
-                setExtendLabel(data.renew_minutes, data.renewals_left);
-                hideChallengeCreate();
-                toggleChallengeUpdate();
-            }
-        })
-        .catch(error => {
-            console.error("[Container] Request error:", error);
-            alert.textContent = error && error.message ? error.message : "Error requesting container.";
-            alert.classList.add("alert-danger");
-            toggleChallengeCreate();
-        })
-        .finally(function () {
-            containerRequestInFlight = false;
-            enableButtons();
-        });
+    attempt(url);
+}
+
+function container_request(challenge_id) {
+    if (startPendingHere()) {
+        return;
+    }
+    beginStart(challenge_id, "/api/v1/containers/request", "Error requesting container.");
 }
 
 function container_renew(challenge_id) {
@@ -402,73 +495,10 @@ function container_stop(challenge_id) {
 }
 
 function container_restart(challenge_id) {
-    if (containerRequestInFlight) {
+    if (startPendingHere()) {
         return;
     }
-    containerRequestInFlight = true;
-
-    let alert = resetAlert();
-
-    fetch("/api/v1/containers/restart", {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "CSRF-Token": init.csrfNonce
-        },
-        body: JSON.stringify({ challenge_id: challenge_id })
-    })
-        .then(async response => {
-            let data = {};
-            try {
-                data = await response.json();
-            } catch (e) {
-                // Some 429 responses may not be JSON; keep data as empty object.
-            }
-
-            if (!response.ok) {
-                let message = data.error || data.message;
-                if (!message && response.status === 429) {
-                    message = "Too many requests. Please wait a few seconds and try again.";
-                }
-                if (!message) {
-                    message = "Error restarting container.";
-                }
-                throw new Error(message);
-            }
-
-            return data;
-        })
-        .then(data => {
-            alert.textContent = ""; // Remove spinner
-            if (data.error || !data.connection || !data.expires_at) {
-                alert.textContent = data.error || "Invalid server response. Please try again.";
-                alert.classList.add("alert-danger");
-                toggleChallengeCreate();
-            } else {
-                // Show connection info
-                let expires = document.createElement('span');
-                expires.id = "deployment-expiry";
-                alert.append(expires, document.createElement('br'));
-                attachExpiryTicker(challenge_id, data.expires_at, expires);
-
-                // Display connection info based on type
-                renderConnectionInfo(data.connection, alert);
-                setExtendLabel(data.renew_minutes, data.renewals_left);
-                hideChallengeCreate();
-                toggleChallengeUpdate();
-            }
-        })
-        .catch(error => {
-            console.error("[Container] Restart error:", error);
-            alert.textContent = error && error.message ? error.message : "Error restarting container.";
-            alert.classList.add("alert-danger");
-            toggleChallengeCreate();
-        })
-        .finally(function () {
-            containerRequestInFlight = false;
-            enableButtons();
-        });
+    beginStart(challenge_id, "/api/v1/containers/restart", "Error restarting container.");
 }
 
 // Initialize: Inject UI elements if template doesn't load

@@ -71,6 +71,7 @@ A comprehensive CTFd plugin that enables dynamic Docker container challenges wit
 - **Redis-Based Expiration**: Precise container killing (0-second accuracy)
 - **Non-Blocking Operations**: Image pulls run in background threads; missing images fail fast instead of blocking web workers
 - **Efficient Port Management**: Thread-safe port allocation
+- **Several gunicorn workers**: each background job runs in one worker at a time (Redis lease) and each expiry is handled once
 - **Database Optimization**: Indexed queries for fast lookups
 
 ## Installation
@@ -186,7 +187,8 @@ Access admin panel: **Admin → Plugin → Containers → Settings**
 - **Allow starting a challenge again after it is solved** (default: off): lets a team replay a solved challenge; its flags then answer "already solved" (no second solve, no points, no false cheat alerts)
 - **Port Range**: Starting port for container mapping (default: 30000)
 - **Max Concurrent Containers (per User/Team)**: default 3
-- **Max Simultaneous Provisions (global)**: how many containers the platform starts at once (default: 4); extra requests get a "try again in a few seconds" message
+- **Max Simultaneous Provisions (global)**: how many containers the platform starts at once (default: 4, 1-1000); extra requests are answered "busy" and the challenge page waits in a queue ("Starting... you are in the queue"), asking again every few seconds for up to two minutes
+- **Requests per Minute per Client Address** (default: 300, 10-100000): ceiling against abuse for starting, extending, restarting and stopping instances, per action and client address. The real limits are per user (team in team mode): 10 starts, extensions and stops and 6 restarts per minute, so a class behind one school address is not throttled as a whole. "Busy" answers count against neither
 - **Resource Limits** (global defaults, can be overridden per challenge):
   - Memory: Default `512m`
   - CPU: Default `0.5` cores
@@ -319,7 +321,7 @@ Before the CTF starts, validate every challenge from **Admin → Containers → 
 
 ![](./image-readme/user.png)
 
-2. Container spawns within seconds
+2. Container spawns within seconds. When the platform is already starting many instances, the page shows "Starting... you are in the queue" and asks again by itself every few seconds (up to two minutes)
 3. One row per endpoint, in the order the admin listed the ports, each with its label and a copy-to-clipboard button:
    - http/https: link that opens in a new tab
    - ssh: `ssh user@host -p PORT`
@@ -339,7 +341,7 @@ Before the CTF starts, validate every challenge from **Admin → Containers → 
 - **Restart**: Stops the current instance and provisions a fresh one with a **new flag**
 - **Auto-Expire**: Container killed exactly at expiration time
 - **Auto-Stop**: Container killed when flag submitted correctly
-- **Crash Recovery**: If a challenge container dies, the platform notices (within a minute, or instantly when the player reopens the challenge) and lets the player fetch a new instance
+- **Crash Recovery**: If a challenge container dies, the platform notices (within about two minutes, or instantly when the player reopens the challenge) and lets the player fetch a new instance
 
 ### Flag Submission
 

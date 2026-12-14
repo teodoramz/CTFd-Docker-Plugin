@@ -138,7 +138,10 @@ settings page (background thread + status polling).
 | `ctfd.service` | Compose service name (compose mode only) |
 
 `list_managed_containers()` filters on `ctfd.managed` **and** the deployment
-ID, so reconciliation can never touch another deployment's containers.
+ID, so reconciliation can never touch another deployment's containers. It
+is one API call (sparse summaries; docker-py would otherwise inspect every
+container and fail when one is removed meanwhile) and returns `None`, not
+an empty list, when the listing fails.
 Per-instance networks carry the same labels.
 
 ## Expiration — two independent paths
@@ -159,9 +162,15 @@ Per-instance networks carry the same labels.
 |-----|----------|--------------|
 | `cleanup_expired` | 1 min | Stops instances whose `expires_at` passed (Redis backup path) |
 | `recover_stale` | 1 min | Fails instances stuck in `pending`/`stopping` (>5 min) or `provisioning` (>10 min) |
-| `reconcile_docker` | 1 min | DB ⇄ Docker sync: instances with missing containers → `died`; orphaned containers/networks → removed. Compose instances count **all** services — one dead service marks the whole instance died |
+| `reconcile_docker` | 1 min | DB ⇄ Docker sync: instances with missing containers → `died`; orphaned containers/networks → removed. Compose instances count **all** services — one dead service marks the whole instance died. A failed listing skips the run; an instance is `died` only after two listings in a row miss it and a lookup by id confirms it (`utils/reconcile.py`) |
 | `infra_check` | 1 min | Discord alerts: Docker unreachable, port pool ≤5% free (15-min cooldown per alert type) |
 | `cleanup_old` | 1 h | Deletes `stopped` rows older than 24h and `error` rows older than 1h |
+
+Every gunicorn worker schedules the jobs; a Redis lease per job
+(`containers:job:<id>`, `utils/joblock.py`) lets one worker run it, and the
+expiry listener claims each expired key (`containers:expiry_claim:<uuid>`)
+so one worker handles it. The provisioning throttle and the infra alert
+cooldowns stay per worker.
 
 The user-facing `info` endpoint additionally self-heals on read: if the DB
 says `running` but Docker definitively reports the container gone, the

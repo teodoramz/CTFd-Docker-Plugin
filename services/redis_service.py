@@ -9,8 +9,21 @@ from datetime import datetime, timedelta
 from CTFd.cache import cache
 
 from ..utils.backoff import Backoff
+from ..utils.joblock import claim_once
 
 logger = logging.getLogger(__name__)
+
+#: How long the first worker's claim on an expired instance blocks the others
+EXPIRY_CLAIM_TTL = 120
+
+
+def raw_redis_client():
+    """CTFd's Redis client, or None when CTFd runs without Redis."""
+    try:
+        client = getattr(cache.cache, '_write_client', None)
+    except Exception:
+        return None
+    return client if client is not None and hasattr(client, 'pipeline') else None
 
 
 class RedisExpirationService:
@@ -239,6 +252,11 @@ class RedisExpirationService:
         Args:
             instance_uuid: Container instance UUID to kill
         """
+        # Every worker receives the event: the first claim handles it
+        if not claim_once(self.redis, f"containers:expiry_claim:{instance_uuid}", EXPIRY_CLAIM_TTL):
+            logger.info(f"Expiry of {instance_uuid} is handled by another worker")
+            return
+
         # Run in app context
         with self.app.app_context():
             try:

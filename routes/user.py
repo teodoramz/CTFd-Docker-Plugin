@@ -1,18 +1,22 @@
 """
 User-facing Routes - Container operations for players
 """
-from flask import Blueprint, request, jsonify
+import functools
+
+from flask import Blueprint, request, jsonify, make_response
 from CTFd.utils.decorators import (
     authed_only,
     during_ctf_time_only,
-    ratelimit,
     require_verified_emails
 )
-from CTFd.utils.user import get_current_user
+from CTFd.utils.user import get_current_user, get_current_user_attrs, get_ip
 from CTFd.utils import get_config
 from CTFd.models import db
+from ..models.config import ContainerConfig
 from ..models.instance import ContainerInstance
 from ..models.challenge import ContainerChallenge
+from ..services.redis_service import raw_redis_client
+from ..utils import ratelimit as rl
 from ..utils.access import is_playable
 from ..utils.errors import ChallengeLocked, ChallengeUnavailable, ContainerError
 from ..utils.lifetime import renewals_left
@@ -44,12 +48,81 @@ def error_response(e, action='process the request'):
     """
     Map an exception to a JSON error. ContainerError messages are meant for
     players; anything else is logged and answered with a generic message so
-    Docker/SQL internals do not leak to the browser.
+    Docker/SQL internals do not leak to the browser. Errors that pass by
+    themselves (busy, Docker unreachable, a start in progress) carry a
+    Retry-After header, and "busy" a "code" the challenge page waits on.
     """
     if isinstance(e, ContainerError):
-        return jsonify({'error': str(e)}), e.status_code
+        body = {'error': str(e)}
+        if e.code:
+            body['code'] = e.code
+        headers = {'Retry-After': str(e.retry_after)} if e.retry_after else {}
+        return jsonify(body), e.status_code, headers
     logger.error(f"Container route failed to {action}: {e}", exc_info=True)
     return jsonify({'error': f'Could not {action} - please try again, or contact an admin if it keeps failing.'}), 500
+
+
+# Counters when CTFd runs without Redis (single worker)
+_memory_counter = rl.MemoryCounter()
+
+
+def _rate_counter():
+    redis = raw_redis_client()
+    return rl.RedisCounter(redis) if redis is not None else _memory_counter
+
+
+def _rate_account():
+    """('team' | 'user', id) the limits count against; None when anonymous."""
+    user = get_current_user_attrs()
+    if not user:
+        return None
+    if get_config('user_mode') == 'teams' and getattr(user, 'team_id', None):
+        return ('team', user.team_id)
+    return ('user', user.id)
+
+
+def account_ratelimit(limit, interval=60):
+    """
+    Limit a POST route per account (user, or team in team mode), with a
+    per-address ceiling (setting rate_limit_per_address) against abuse.
+    CTFd's own ratelimit decorator counts per client address only, so a
+    class behind one NAT address shared one budget. 503 answers (all
+    provisioning slots busy, Docker host unreachable) are not counted.
+    See utils/ratelimit.py.
+    """
+    def decorator(f):
+        @functools.wraps(f)
+        def wrapper(*args, **kwargs):
+            if request.method != 'POST':
+                return f(*args, **kwargs)
+            try:
+                store = _rate_counter()
+                own_key, address_key = rl.limit_keys(request.endpoint, get_ip(), _rate_account())
+                ceiling = rl.address_limit(ContainerConfig.get('rate_limit_per_address',
+                                                               rl.DEFAULT_ADDRESS_LIMIT))
+                decision = rl.check(store, own_key, limit, address_key, ceiling, interval)
+            except Exception as e:
+                # Like the port locks: a Redis problem must not block players
+                logger.warning(f"Rate limit unavailable ({e}); request allowed")
+                return f(*args, **kwargs)
+
+            if not decision.allowed:
+                message = (f"Too many requests - please wait {decision.retry_after} "
+                           f"seconds and try again.")
+                response = jsonify({'error': message, 'message': message, 'code': 'rate_limited'})
+                response.status_code = 429
+                response.headers['Retry-After'] = str(decision.retry_after)
+                return response
+
+            response = make_response(f(*args, **kwargs))
+            if response.status_code == 503:
+                try:
+                    rl.refund(store, decision)
+                except Exception as e:
+                    logger.warning(f"Rate limit refund failed: {e}")
+            return response
+        return wrapper
+    return decorator
 
 
 def serialize_connection(instance):
@@ -150,7 +223,7 @@ def get_account_id():
 @authed_only
 @during_ctf_time_only
 @require_verified_emails
-@ratelimit(method='POST', limit=10, interval=60)
+@account_ratelimit(limit=10, interval=60)
 def request_container():
     """
     Request a new container or get existing one
@@ -311,7 +384,7 @@ def get_container_info(challenge_id):
 @authed_only
 @during_ctf_time_only
 @require_verified_emails
-@ratelimit(method='POST', limit=10, interval=60)
+@account_ratelimit(limit=10, interval=60)
 def renew_container():
     """
     Renew (extend) container expiration
@@ -366,7 +439,7 @@ def renew_container():
 @authed_only
 @during_ctf_time_only
 @require_verified_emails
-@ratelimit(method='POST', limit=10, interval=60)
+@account_ratelimit(limit=10, interval=60)
 def stop_container():
     """
     Stop running container
@@ -417,7 +490,7 @@ def stop_container():
 @authed_only
 @during_ctf_time_only
 @require_verified_emails
-@ratelimit(method='POST', limit=6, interval=60)
+@account_ratelimit(limit=6, interval=60)
 def restart_container():
     """
     Restart container: stop the current instance and provision a fresh one

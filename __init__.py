@@ -861,63 +861,53 @@ def _initialize_default_config():
 
 def _setup_background_jobs(app):
     """
-    Setup background jobs for cleanup
-    
-    TODO: Sử dụng APScheduler hoặc Celery cho production
+    Schedule the background jobs (APScheduler, one scheduler per worker).
+
+    With several gunicorn workers each worker loads the plugin and starts
+    its own scheduler; a Redis lease per job lets only one worker run it
+    (utils/joblock.py). Without Redis every worker runs every job.
     """
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
-        
-        scheduler = BackgroundScheduler()
-        
-        # Cleanup expired instances every 1 minute
-        if container_service:
-            scheduler.add_job(
-                func=lambda: _run_with_app_context(app, container_service.cleanup_expired_instances),
-                trigger="interval",
-                minutes=1,
-                id='cleanup_expired'
-            )
-            logger.info("Scheduled: cleanup_expired_instances (every 1 minute)")
+        from .services.redis_service import raw_redis_client
+        from .utils.joblock import JobLease, lease_ttl
 
-        # Recover stuck instances + sync DB with Docker every 1 minute
-        if container_service:
-            scheduler.add_job(
-                func=lambda: _run_with_app_context(app, container_service.recover_stale_instances),
-                trigger="interval",
-                minutes=1,
-                id='recover_stale'
-            )
-            scheduler.add_job(
-                func=lambda: _run_with_app_context(app, container_service.reconcile_with_docker),
-                trigger="interval",
-                minutes=1,
-                id='reconcile_docker'
-            )
-            scheduler.add_job(
-                func=lambda: _run_with_app_context(app, container_service.check_infrastructure),
-                trigger="interval",
-                minutes=1,
-                id='infra_check'
-            )
-            logger.info("Scheduled: recover_stale_instances + reconcile_with_docker + check_infrastructure (every 1 minute)")
-        
-        # Cleanup old instances every 1 hour
-        if container_service:
-            scheduler.add_job(
-                func=lambda: _run_with_app_context(app, container_service.cleanup_old_instances),
-                trigger="interval",
-                hours=1,
-                id='cleanup_old'
-            )
-            logger.info("Scheduled: cleanup_old_instances (every 1 hour)")
-        
+        if not container_service:
+            logger.warning("Background jobs not scheduled (container service unavailable)")
+            return
+
+        scheduler = BackgroundScheduler()
+        lease = JobLease(raw_redis_client)
+
+        def add_job(job_id, func, seconds):
+            ttl = lease_ttl(seconds)
+
+            def run():
+                if not lease.acquire(job_id, ttl):
+                    logger.debug(f"Job {job_id} runs in another worker")
+                    return
+                _run_with_app_context(app, func)
+
+            scheduler.add_job(func=run, trigger="interval", seconds=seconds, id=job_id)
+
+        # Expired instances: backup for the Redis-based expiry
+        add_job('cleanup_expired', container_service.cleanup_expired_instances, 60)
+        # Recover stuck instances, sync DB with Docker, infrastructure alerts
+        add_job('recover_stale', container_service.recover_stale_instances, 60)
+        add_job('reconcile_docker', container_service.reconcile_with_docker, 60)
+        add_job('infra_check', container_service.check_infrastructure, 60)
+        logger.info("Scheduled: cleanup_expired_instances + recover_stale_instances + "
+                    "reconcile_with_docker + check_infrastructure (every 1 minute)")
+        # Old stopped/error rows
+        add_job('cleanup_old', container_service.cleanup_old_instances, 3600)
+        logger.info("Scheduled: cleanup_old_instances (every 1 hour)")
+
         scheduler.start()
-        
+
         # Shutdown scheduler on app exit
         import atexit
         atexit.register(lambda: scheduler.shutdown())
-        
+
     except ImportError:
         logger.warning("APScheduler not installed, background jobs disabled")
     except Exception as e:

@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 from ..utils.backoff import Backoff
 from ..utils.caps import filter_caps
 from ..utils.errors import DockerUnavailable
+from ..utils.reconcile import container_labels, owned_containers
 
 logger = logging.getLogger(__name__)
 
@@ -545,22 +546,24 @@ class DockerService:
             time.sleep(interval)
 
     def list_managed_networks(self):
-        """List per-instance networks created by this plugin (label-filtered)"""
+        """
+        Per-instance networks created by this plugin (label-filtered), or
+        None when they could not be listed (callers skip their work then).
+        """
         client = self._connected_client()
         if client is None:
-            return []
+            return None
         try:
             networks = client.networks.list(filters={'label': 'ctfd.managed=true'})
-            if not self.deployment_id:
-                return [n for n in networks if n.attrs.get('Labels', {}).get('ctfd.instance_uuid')]
-            return [
-                n for n in networks
-                if n.attrs.get('Labels', {}).get('ctfd.instance_uuid')
-                and n.attrs.get('Labels', {}).get('ctfd.deployment') in (None, '', self.deployment_id)
-            ]
         except Exception as e:
-            logger.error(f"Error listing networks: {e}")
-            return []
+            logger.warning(f"Listing networks failed: {e}")
+            return None
+        return [
+            n for n in networks
+            if (n.attrs.get('Labels') or {}).get('ctfd.instance_uuid')
+            and (not self.deployment_id
+                 or (n.attrs.get('Labels') or {}).get('ctfd.deployment') in (None, '', self.deployment_id))
+        ]
 
     def container_exists(self, container_id: str) -> Optional[bool]:
         """
@@ -610,32 +613,42 @@ class DockerService:
     
     def list_managed_containers(self):
         """
-        List all containers managed by this plugin
-        
+        All containers of this deployment managed by this plugin.
+
         Returns:
-            List of container objects
+            List of (sparse) container models, or None when the listing
+            failed or Docker is unreachable. None never means "no
+            containers": callers must skip what they wanted to do with the
+            list. Read labels with utils.reconcile.container_labels().
+
+        One API call: the summaries already carry id, state and labels.
+        docker-py would otherwise inspect every container in turn, and a
+        container removed in between (a player's stop, an expiry) made the
+        whole call fail with NotFound. ignore_removed keeps that harmless
+        should inspecting ever be turned back on.
         """
         client = self._connected_client()
         if client is None:
-            return []
+            return None
 
         try:
             containers = client.containers.list(
                 all=True,
-                filters={'label': 'ctfd.managed=true'}
+                filters={'label': 'ctfd.managed=true'},
+                sparse=True,
+                ignore_removed=True,
             )
-            if not self.deployment_id:
-                return containers
-            # Only containers belonging to THIS deployment. Containers without
-            # the label are legacy ones created before the label existed -
-            # treat them as ours (pre-label behavior assumed a single deployment).
-            return [
-                c for c in containers
-                if c.labels.get('ctfd.deployment') in (None, '', self.deployment_id)
-            ]
+        except (requests.exceptions.ConnectionError, ConnectionError, EOFError, OSError) as e:
+            self._mark_lost(client, e)
+            logger.warning(f"Listing containers failed: {e}")
+            return None
         except Exception as e:
-            logger.error(f"Error listing containers: {e}")
-            return []
+            logger.warning(f"Listing containers failed: {e}")
+            return None
+        # Only containers belonging to THIS deployment. Containers without
+        # the label are legacy ones created before the label existed -
+        # treat them as ours (pre-label behavior assumed a single deployment).
+        return owned_containers(containers, self.deployment_id)
     
     def list_images(self):
         """
@@ -770,8 +783,11 @@ class DockerService:
         
         try:
             containers = self.list_managed_containers()
+            if containers is None:
+                logger.warning("Orphan cleanup skipped: listing the containers failed")
+                return
             for container in containers:
-                instance_uuid = container.labels.get('ctfd.instance_uuid')
+                instance_uuid = container_labels(container).get('ctfd.instance_uuid')
                 if instance_uuid and instance_uuid not in instance_uuids:
                     logger.info(f"Cleaning up orphaned container {container.id[:12]}")
                     try:

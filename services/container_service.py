@@ -25,6 +25,7 @@ from ..utils.lifetime import renewals_left
 from ..utils.limits import limit_message, parse_limit
 from ..utils.naming import container_base_name
 from ..utils.ports import endpoint_view, label_slug, ports_map_key
+from ..utils.reconcile import ACTIVE_STATES, MissingTracker, reconcile
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,9 @@ class ContainerService:
         self.port_manager = port_manager
         self.notification_service = notification_service
         self._cleanup_running = False  # Prevent overlapping cleanup jobs
+        # Running instances missing from the last container listings: one
+        # missing observation is never enough to remove an instance
+        self._missing_tracker = MissingTracker()
         # Global provisioning throttle: bounds how many containers this worker
         # provisions at once, so a stampede of "Fetch Instance" clicks at CTF
         # start cannot overwhelm the Docker host.
@@ -977,77 +981,53 @@ class ContainerService:
           connection and can immediately request a new one.
         - Docker containers whose instance is no longer active are removed
           (orphans left behind by failed stops or manual DB edits).
+
+        A failed listing skips the run, and an instance is only marked dead
+        after two listings in a row miss it and a lookup by id confirms it
+        (rules and tests: utils/reconcile.py).
         """
         if not self.docker or not self.docker.is_connected():
             return
 
-        try:
-            containers = self.docker.list_managed_containers()
-        except Exception as e:
-            logger.error(f"Reconcile: failed to list containers: {e}")
+        # Docker first, then the database: every container in the listing
+        # already has its instance row when the rows are read
+        listing = self.docker.list_managed_containers()
+        if listing is None:
+            logger.warning("Reconcile skipped: listing the Docker containers failed; "
+                           "no instance is touched this run")
             return
+        networks = self.docker.list_managed_networks()
 
-        live_counts = {}
-        for container in containers:
-            container_uuid = container.labels.get('ctfd.instance_uuid')
-            if container_uuid:
-                live_counts[container_uuid] = live_counts.get(container_uuid, 0) + 1
-
-        # 1. Running instances with missing containers -> mark stopped.
-        # For compose instances a single dead service breaks the challenge,
-        # so anything less than the full set counts as died.
-        running = ContainerInstance.query.filter(
-            ContainerInstance.status == 'running'
+        # One query for every active state, so an instance that turns from
+        # 'provisioning' to 'running' meanwhile cannot fall between two queries
+        instances = ContainerInstance.query.filter(
+            ContainerInstance.status.in_(ACTIVE_STATES)
         ).all()
 
-        # Grace period so we never kill an instance whose container was
-        # created after our container listing above (startup race).
-        grace = datetime.utcnow() - timedelta(seconds=60)
+        def remove_container(container):
+            try:
+                container.stop(timeout=3)
+            except Exception:
+                pass
+            try:
+                container.remove(force=True)
+            except Exception:
+                pass
 
-        active_uuids = set()
-        for instance in running:
-            active_uuids.add(instance.uuid)
-            expected = len(instance.container_ids) if instance.container_ids else 1
-            if (live_counts.get(instance.uuid, 0) < expected
-                    and instance.started_at
-                    and instance.started_at < grace):
-                logger.warning(f"Container(s) for instance {instance.uuid} died unexpectedly - marking stopped")
-                try:
-                    self.stop_instance(instance, user_id=None, reason='died')
-                except Exception as e:
-                    logger.error(f"Failed to mark dead instance {instance.uuid}: {e}")
+        def remove_network(network):
+            network.remove()
+            logger.info(f"Removed orphaned network {network.name}")
 
-        # Provisioning/stopping instances are also "active" - don't touch their containers
-        transitional = ContainerInstance.query.filter(
-            ContainerInstance.status.in_(['pending', 'provisioning', 'stopping'])
-        ).all()
-        for instance in transitional:
-            active_uuids.add(instance.uuid)
-
-        # 2. Containers with no active instance -> orphans, remove them
-        for container in containers:
-            container_uuid = container.labels.get('ctfd.instance_uuid')
-            if container_uuid and container_uuid not in active_uuids:
-                logger.warning(f"Removing orphaned container {container.id[:12]} (instance {container_uuid})")
-                try:
-                    container.stop(timeout=3)
-                except Exception:
-                    pass
-                try:
-                    container.remove(force=True)
-                except Exception:
-                    pass
-
-        # 3. Per-instance (compose) networks with no active instance -> remove
-        for network in self.docker.list_managed_networks():
-            network_uuid = network.attrs.get('Labels', {}).get('ctfd.instance_uuid')
-            if network_uuid and network_uuid not in active_uuids:
-                try:
-                    network.remove()
-                    logger.info(f"Removed orphaned network {network.name}")
-                except Exception:
-                    # Still has containers attached (being removed) - next run
-                    pass
+        reconcile(
+            listing, instances, self._missing_tracker,
+            container_exists=self.docker.container_exists,
+            mark_dead=lambda instance: self.stop_instance(instance, user_id=None, reason='died'),
+            remove_container=remove_container,
+            now=datetime.utcnow(),
+            networks=networks,
+            remove_network=remove_network,
+            log=logger,
+        )
 
     def cleanup_old_instances(self):
         """

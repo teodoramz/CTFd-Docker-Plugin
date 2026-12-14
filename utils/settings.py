@@ -8,6 +8,7 @@ the route and never stored in the database.
 """
 from . import validation as v
 from .cheat_policy import validate_policy
+from .ratelimit import MAX_ADDRESS_LIMIT, MIN_ADDRESS_LIMIT
 
 
 def _bool(value, field):
@@ -49,6 +50,9 @@ FIELDS = {
                                        lambda x, f: str(v.validate_int(x, f, 1, 1000))),
     'max_concurrent_provisions': ('Max simultaneous provisions',
                                   lambda x, f: str(v.validate_int(x, f, 1, 1000))),
+    'rate_limit_per_address': ('Requests per minute per client address',
+                               lambda x, f: str(v.validate_int(x, f, MIN_ADDRESS_LIMIT,
+                                                               MAX_ADDRESS_LIMIT))),
     'container_discord_webhook_url': ('Discord webhook', lambda x, f: v.validate_discord_webhook(x)),
     'cheat_autoban': ('Auto-ban on flag reuse', lambda x, f: validate_policy(x)),
     'allow_start_after_solve': ('Start after solve', _bool),

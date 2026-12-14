@@ -8,6 +8,10 @@ logged, and the player gets a generic message.
 class ContainerError(Exception):
     """Base class: expected, player-facing failure."""
     status_code = 400
+    #: Short machine-readable reason in the JSON answer (None: not sent)
+    code = None
+    #: Seconds a client should wait before asking again (Retry-After header)
+    retry_after = None
 
 
 class ChallengeUnavailable(ContainerError):
@@ -32,16 +36,24 @@ class ContainerLimitReached(ContainerError):
 class StartInProgress(ContainerError):
     """Another start for the same account is running right now."""
     status_code = 429
+    retry_after = 3
 
 
 class ProvisioningBusy(ContainerError):
-    """The global provisioning throttle is saturated."""
+    """
+    The global provisioning throttle is saturated. The challenge page waits
+    in the queue: it asks again after Retry-After seconds.
+    """
     status_code = 503
+    code = 'busy'
+    retry_after = 3
 
 
 class DockerUnavailable(ContainerError):
     """The Docker host cannot be reached at the moment."""
     status_code = 503
+    code = 'docker_unavailable'
+    retry_after = 30
 
 
 class RenewalLimitReached(ContainerError):

@@ -226,6 +226,7 @@ def settings():
         'subdomain_network': ContainerConfig.get('subdomain_network', 'ctfd-challenges'),
         'container_max_concurrent_count': ContainerConfig.get('container_max_concurrent_count', '3'),
         'max_concurrent_provisions': ContainerConfig.get('max_concurrent_provisions', '4'),
+        'rate_limit_per_address': ContainerConfig.get('rate_limit_per_address', '300'),
         'container_discord_webhook_url': ContainerConfig.get('container_discord_webhook_url', ''),
         'cheat_autoban': ContainerConfig.get('cheat_autoban', 'off'),
         'allow_start_after_solve': ContainerConfig.get('allow_start_after_solve', 'false'),

@@ -213,8 +213,22 @@
 					id="max_concurrent_provisions" placeholder="4" min="1"
 					value="{{ settings.max_concurrent_provisions }}">
 				<small class="form-text text-muted">
-					How many containers the platform starts at the same time. Extra requests get a
-					"try again in a few seconds" message - protects the Docker host from start-of-CTF stampedes.
+					How many containers the platform starts at the same time. Extra requests are answered
+					"busy" and the challenge page waits in a queue, asking again every few seconds for up to
+					two minutes - protects the Docker host from start-of-CTF stampedes.
+				</small>
+			</div>
+
+			<div class="form-group">
+				<label for="rate_limit_per_address">Requests per Minute per Client Address</label>
+				<input class="form-control" type="number" name="rate_limit_per_address"
+					id="rate_limit_per_address" placeholder="300" min="10" max="100000"
+					value="{{ settings.rate_limit_per_address }}">
+				<small class="form-text text-muted">
+					Ceiling against abuse for starting, extending, restarting and stopping instances, per
+					action and per client address. A class behind one school address shares it, so keep it
+					well above the class size. Each user (team in team mode) also has its own limit: 10 per
+					minute per action, 6 restarts. "Busy" answers are not counted.
 				</small>
 			</div>
 

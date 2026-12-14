@@ -17,8 +17,17 @@ running (`@during_ctf_time_only`) and a verified email when verification is
 enabled. In team mode the user must belong to a team; instances are owned by
 the **account** (team in team mode, user otherwise).
 
+Rate limits count per account (team in team mode, user otherwise), so
+players behind one address do not share them; anonymous requests count per
+address. Each `POST` route also has a per-address ceiling against abuse
+(setting *Requests per Minute per Client Address*, default 300 per minute
+per route). Windows are fixed (one minute from the first request). A
+refused request gets `429` with `{"error": "Too many requests - please wait
+N seconds and try again.", "code": "rate_limited"}` and a `Retry-After: N`
+header. `503` answers (busy, Docker host unreachable) are not counted.
+
 ### `POST /request` — fetch (or reuse) an instance
-Rate limit: 10/min. Body: `{"challenge_id": <int>}`
+Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
 
 Returns the existing instance if one is already running, otherwise creates
 one (subject to the per-account concurrent limit and the global provisioning
@@ -69,8 +78,8 @@ Errors (JSON `{"error": "…"}`, the message is meant for the player):
 | 404 | Unknown, hidden or not-yet-visible challenge (also for `/restart`, `/renew`, `/info`) |
 | 403 | Prerequisites of the challenge not solved; concurrent-container limit reached (the message names the blocking challenges) |
 | 409 | Challenge already solved (unless *Allow starting a challenge again after it is solved* is on); renewal limit reached (`"Maximum renewals (1) reached"`) |
-| 429 | Another start for the same account is in progress; rate limit |
-| 503 | Docker host unreachable ("The challenge server cannot be reached right now"); global provisioning throttle saturated |
+| 429 | Another start for the same account is in progress (`Retry-After: 3`); rate limit (`"code": "rate_limited"`, `Retry-After` = seconds left in the window) |
+| 503 | Global provisioning throttle saturated: `"code": "busy"`, `Retry-After: 3` — ask again then (the challenge page does so by itself for up to two minutes); Docker host unreachable ("The challenge server cannot be reached right now"): `"code": "docker_unavailable"`, `Retry-After: 30` |
 | 400 | Other expected failures (e.g. image missing on the Docker host) |
 | 500 | Unexpected error; the message is generic, details are in the CTFd log |
 
@@ -80,7 +89,7 @@ after self-healing a dead container), otherwise the same shape as `/request`
 plus `"status": "running" | "provisioning"`.
 
 ### `POST /renew` — extend expiry
-Rate limit: 10/min. Body: `{"challenge_id": <int>}`
+Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
 
 Adds the configured renewal length (setting `renew_extension_minutes`,
 default 5 minutes) **on top of the remaining time**, up to `max_renewals`
@@ -90,13 +99,13 @@ default 5 minutes) **on top of the remaining time**, up to `max_renewals`
 "timeout_minutes": <int>}`; 409 once no renewal is left.
 
 ### `POST /stop` — terminate the instance
-Rate limit: 10/min. Body: `{"challenge_id": <int>}`
+Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
 
 Idempotent: returns `{"success": true, "status": "already_stopped"}` when
 there is nothing to stop.
 
 ### `POST /restart` — fresh instance, fresh flag
-Rate limit: 6/min. Body: `{"challenge_id": <int>}`
+Rate limit: 6/min per account. Body: `{"challenge_id": <int>}`
 
 Stops the current instance (its flag stops validating) and provisions a
 new one. Counts against the concurrent-container limit like `/request`.

@@ -82,3 +82,18 @@ def test_allow_start_after_solve_setting():
     assert clean_settings({'allow_start_after_solve': 'false'}, CURRENT) == {'allow_start_after_solve': 'false'}
     with pytest.raises(ValueError):
         clean_settings({'allow_start_after_solve': 'sometimes'}, CURRENT)
+
+
+def test_max_concurrent_provisions_allows_eight():
+    assert clean_settings({'max_concurrent_provisions': '8'}, CURRENT) == {'max_concurrent_provisions': '8'}
+    for bad in ('0', '1001', 'many'):
+        with pytest.raises(ValueError):
+            clean_settings({'max_concurrent_provisions': bad}, CURRENT)
+
+
+def test_rate_limit_per_address_setting():
+    assert clean_settings({'rate_limit_per_address': '300'}, CURRENT) == {'rate_limit_per_address': '300'}
+    assert clean_settings({'rate_limit_per_address': ' 1000 '}, CURRENT) == {'rate_limit_per_address': '1000'}
+    for bad in ('9', '100001', '', 'lots', '-5'):
+        with pytest.raises(ValueError, match='per client address'):
+            clean_settings({'rate_limit_per_address': bad}, CURRENT)

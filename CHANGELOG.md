@@ -1,5 +1,44 @@
 # Changelog
 
+## v2.1.2
+
+### Fixed
+- **Running instances removed by the reconcile job**: when a container
+  disappeared while the job listed them (a player's stop, an expiry, an
+  admin bulk stop), docker-py's listing failed with NotFound, the failure
+  read as "no containers" and every running instance older than a minute
+  was stopped as `died`. The listing is now one API call (sparse summaries,
+  `ignore_removed=True`), a failed listing returns `None` and the run is
+  skipped with a warning, and an instance is only marked dead when two
+  listings in a row miss its container(s) and a lookup by id confirms one
+  is gone (a crashed container is now noticed within about two minutes;
+  the info endpoint still notices at once). Rows of every active state are
+  read in one query after the listing, so an instance that turns from
+  `provisioning` to `running` meanwhile no longer looks orphaned. A failed
+  network listing skips only the network cleanup
+- **Several gunicorn workers**: every worker ran every background job and
+  handled every expiry event. Each job now runs in one worker at a time
+  (Redis lease that the running worker renews; another takes over when it
+  stops) and each expiry is handled once. Without Redis every worker still
+  runs every job
+
+### Changed
+- **Rate limits per account**: start, extend, stop (10 per minute) and
+  restart (6 per minute) count per user, or per team in team mode, instead
+  of per client address, so a class behind one school address no longer
+  shares one budget. Anonymous requests count per address. New setting
+  **Requests per Minute per Client Address** (`rate_limit_per_address`,
+  default 300, 10-100000, per action) caps one address against abuse.
+  Fixed one-minute windows; a refused request gets `Retry-After`. "Busy"
+  and "Docker unreachable" answers (503) count against neither limit
+- **Start queue**: while all provisioning slots are busy, Fetch Instance
+  (and Restart) shows "Starting... you are in the queue" and asks again by
+  itself every 3-5 s (the server's `Retry-After` plus a little jitter) for
+  up to two minutes; any other answer ends the wait. Opening a challenge
+  still shows the button at once, without a loading indicator
+- 503 answers carry `Retry-After` (busy: 3 s, Docker unreachable: 30 s) and
+  a `code` (`busy`, `docker_unavailable`); 429 answers carry `Retry-After`
+
 ## v2.1.1
 
 ### Changed

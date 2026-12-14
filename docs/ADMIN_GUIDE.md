@@ -15,7 +15,8 @@ Operating the plugin before and during a CTF. For installation see the
 | Renewal Length | Minutes one "Extend" adds (1–1440) | 5 |
 | Port Range | Host ports allocated to instances | 30000–31000 |
 | Max Concurrent Containers (per User/Team) | Per-account instance cap; the error message tells players which challenges hold their slots | 3 |
-| Max Simultaneous Provisions (global) | How many containers the platform starts at once; extra requests get "try again in a few seconds". Protects the Docker host at CTF start | 4 |
+| Max Simultaneous Provisions (global) | How many containers the platform starts at once (1–1000); extra requests are answered "busy" and the challenge page waits in a queue, asking again every 3–5 s for up to two minutes. Protects the Docker host at CTF start. Counted per gunicorn worker: with 2 workers up to twice this many start at once | 4 |
+| Requests per Minute per Client Address | Ceiling against abuse for start, extend, restart and stop, per action and client address (10–100000). The real limits are per user (team in team mode): 10 per minute per action, 6 restarts; "busy" answers count against neither. Keep it well above the number of players behind one school address | 300 |
 | Max Memory / Max CPU | Global resource defaults (per-challenge overrides win) | 512m / 0.5 |
 | Subdomain routing | Traefik-based subdomains for the http endpoints of a challenge (ssh/tcp/https endpoints keep host ports) — see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md) | off |
 | Discord Webhook | Receives cheat alerts, provisioning errors and infrastructure alerts; test buttons included. Must be an `https://discord.com/api/webhooks/...` URL | empty |
@@ -183,10 +184,21 @@ With a Discord webhook configured you receive:
 | Infra check | 1 min | The Discord infrastructure alerts above |
 | Old-row cleanup | 1 h | Deletes `stopped` rows >24 h and `error` rows >1 h |
 
+With several gunicorn workers every worker schedules these jobs, but a
+Redis lease per job lets one worker run it (the worker that holds the lease
+keeps it; another takes over within about two minutes if it stops). Each
+Redis expiry event is handled by one worker. Without Redis every worker runs
+every job.
+
 Practical consequences:
-- A challenge container that crashes is detected within a minute (or
-  instantly when the player reopens the challenge) — the player just fetches
-  a new instance.
+- A challenge container that crashes is detected within about two minutes
+  (or instantly when the player reopens the challenge) — the player just
+  fetches a new instance.
+- Reconcile only marks an instance dead when two listings in a row miss its
+  container(s) **and** a lookup by id confirms one is gone. A listing that
+  fails (Docker or SSH error, a container removed while listing) skips the
+  run with a warning in the CTFd log ("Reconcile skipped: …"); it never
+  reads as "no container is alive".
 - Killing containers behind the plugin's back (`docker rm -f …`) is safe;
   reconcile squares the books.
 
@@ -204,7 +216,8 @@ treated as belonging to the local deployment.
 | "Docker image … is not available on the Docker host" | Pull the image (Settings → Pull Docker Image); tags are required |
 | "Container failed to start: … last logs: …" | The image can't run with the challenge's hardening — usually missing capabilities (e.g. nginx needs `CHOWN,SETUID,SETGID,NET_BIND_SERVICE`), a bad command, or `Read-only file system` with a read-only root filesystem (add the directory to the tmpfs mounts). The dry run shows the same diagnostics |
 | "Capabilities: not allowed: …" when saving or importing | The challenge asks for a capability outside the allowed list or a misspelt one; the message lists the allowed set — see [CHALLENGE_AUTHORING.md](CHALLENGE_AUTHORING.md#security--capabilities) |
-| "The platform is starting many containers right now" | Global provision throttle engaged — expected under load; raise *Max Simultaneous Provisions* if the Docker host has headroom |
+| "Starting... you are in the queue" on the challenge page, or "The platform is starting many containers right now" | Global provision throttle engaged — expected under load; the page asks again by itself for up to two minutes. Raise *Max Simultaneous Provisions* if the Docker host has headroom |
+| "Too many requests - please wait N seconds" | The player's own limit (10 per minute per action, 6 restarts) or, for a whole class behind one address, *Requests per Minute per Client Address* |
 | "You have reached the maximum number of concurrent containers" | Player hit the per-account cap; the message names the blocking challenges |
 | Players report dead connection info | Should self-heal ≤1 min (reconcile) or on modal reopen; if persistent, check `GET /admin/containers/api/docker/health` |
 | Expiry not precise (only minute-level) | Redis keyspace notifications unavailable — ensure `--notify-keyspace-events Ex` and that `REDIS_URL` points at the DB the plugin uses; the 1-min poller still guarantees cleanup |

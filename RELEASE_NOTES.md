@@ -11,6 +11,12 @@ Changes since v1.0.0 of this fork of [phannhat17/CTFd-Docker-Plugin](https://git
 - **Challenge CSV export** in the import format.
 - Many fixes: flags accepted on the wrong challenge, hidden or locked challenges startable through the API, Docker over SSH session exhaustion, reconnects after Docker or Redis outages, port locks, form bugs. The Docker SSH key is no longer stored in the database.
 
+## Since v2.1.0
+
+- **v2.1.1**: the "Fetch Instance" button is shown at once when a challenge opens, without a loading indicator.
+- **v2.1.2**: the reconcile job no longer removes running instances after a failed or partial container listing; the request limit counts per account (with a separate ceiling per address), so a classroom behind one address is not throttled; a busy start answers `busy` with `Retry-After` and the page retries by itself; each background job runs once when CTFd has several workers.
+- **v2.1.3**: two starts at the same moment from one account give one instance; a stop during start-up wins and leaves no container behind; a stop runs once; the challenge window no longer shows another challenge's controls.
+
 ## Upgrade notes
 
 - New database columns are added automatically at startup.

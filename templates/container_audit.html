@@ -14,16 +14,48 @@
 		padding: 15px;
 	}
 
-	.details-cell {
-		max-width: 340px;
+	/* The table stays inside its card: columns wrap where they can, the
+	   Details column takes a fixed share, and anything that still does not
+	   fit scrolls inside .table-responsive instead of spilling out. */
+	.audit-table {
+		width: 100%;
+	}
+
+	/* the admin theme sets .table thead th to nowrap */
+	.table.audit-table thead th {
+		white-space: normal;
+	}
+
+	.table.audit-table th,
+	.table.audit-table td {
+		padding-left: 0.5rem;
+		padding-right: 0.5rem;
+	}
+
+	.audit-table .name-cell {
+		overflow-wrap: anywhere;
+	}
+
+	.audit-table .event-badge {
+		white-space: normal;
+		text-align: left;
+	}
+
+	.audit-table .ip-cell,
+	.audit-table .ip-cell code {
+		white-space: nowrap;
+	}
+
+	.audit-table .details-cell {
+		width: 32%;
+	}
+
+	.details-cell details {
+		min-width: 200px;
 	}
 
 	.details-cell summary {
 		cursor: pointer;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		max-width: 320px;
 	}
 
 	.details-cell summary:focus {
@@ -33,14 +65,19 @@
 	.details-cell .badge {
 		font-weight: normal;
 		font-family: monospace;
+		white-space: normal;
+		overflow-wrap: anywhere;
+		text-align: left;
+		/* leave room for the disclosure marker on the first line */
+		max-width: calc(100% - 1.5em);
+		vertical-align: top;
 	}
 
 	.details-cell pre {
-		max-width: 320px;
-		max-height: 220px;
+		max-height: 260px;
 		overflow: auto;
 		white-space: pre-wrap;
-		word-break: break-all;
+		overflow-wrap: anywhere;
 		font-size: 0.75rem;
 	}
 </style>
@@ -111,7 +148,8 @@
 </div>
 
 <div class="card">
-	<table class="table table-striped mb-0">
+	<div class="table-responsive">
+	<table class="table table-striped mb-0 audit-table">
 		<thead>
 			<tr>
 				<th class="pl-4">Timestamp (UTC)</th>
@@ -128,18 +166,23 @@
 			{% if logs and logs.items|length > 0 %}
 			{% for log in logs.items %}
 			<tr>
-				<td class="pl-4 text-muted small text-nowrap">
+				<td class="pl-4 text-muted small">
 					{{ log.timestamp.strftime('%Y-%m-%d %H:%M:%S') if log.timestamp else '-' }}
 				</td>
 				<td>
 					{% set badge_color = 'danger' if log.severity in ('critical', 'error') else 'warning' if
 					log.severity == 'warning' else 'secondary' %}
-					<span class="badge badge-{{ badge_color }}">{{ log.event_type }}</span>
+					{# <wbr> lets long event names wrap after an underscore #}
+					<span class="badge badge-{{ badge_color }} event-badge">
+						{%- for part in (log.event_type or '').split('_') -%}
+						{{ part }}{% if not loop.last %}_<wbr>{% endif %}
+						{%- endfor -%}
+					</span>
 				</td>
 				<td class="text-center">
 					<span class="small text-muted">{{ (log.severity or 'info') | capitalize }}</span>
 				</td>
-				<td>
+				<td class="name-cell">
 					{% if log.challenge_id %}
 					{% if challenge_names.get(log.challenge_id) %}
 					<a href="{{ url_for('admin.challenges_detail', challenge_id=log.challenge_id) }}">
@@ -152,7 +195,7 @@
 					<span class="text-muted small">-</span>
 					{% endif %}
 				</td>
-				<td>
+				<td class="name-cell">
 					{% if log.account_id %}
 					{% if is_teams_mode %}
 					{% set team = log.account_id | get_team %}
@@ -177,7 +220,7 @@
 					<span class="text-muted small">-</span>
 					{% endif %}
 				</td>
-				<td>
+				<td class="name-cell">
 					{% if log.user_id %}
 					{% set user = log.user_id | get_user %}
 					{% if user %}
@@ -191,7 +234,7 @@
 					<span class="text-muted small">-</span>
 					{% endif %}
 				</td>
-				<td>
+				<td class="ip-cell">
 					{% if log.ip_address %}
 					<code class="small">{{ log.ip_address }}</code>
 					{% else %}
@@ -237,6 +280,7 @@
 			{% endif %}
 		</tbody>
 	</table>
+	</div>
 </div>
 
 {% if logs.pages > 1 %}

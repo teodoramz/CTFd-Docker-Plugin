@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.1.4
+
+### Fixed
+- **Audit Log layout**: the table was wider than its card; IP addresses
+  wrapped one character per line and the Details column ran out of the
+  card. The table now fits the card: long event names wrap after an
+  underscore, the IP stays on one line, the Details column takes a fixed
+  share and wraps or scrolls the expanded entry inside it, and a table that
+  is still too wide (narrow windows) scrolls inside the card
+- **Settings help for Max Renewals** said each extension adds 5 minutes; it
+  now refers to the Renewal Length setting
+- **Settings help for subdomain routing** said challenges with connection
+  type "http", "https" or "web" get a subdomain; only `http` endpoints of
+  single-image challenges do (`https`, `ssh`, `tcp` and compose challenges
+  keep host:port), and the help and examples now say so
+- **Port total on the settings page** was one short: the range includes
+  both ends (30000–31000 is 1001 ports)
+
 ## v2.1.3
 
 ### Fixed

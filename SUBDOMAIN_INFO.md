@@ -2,7 +2,7 @@
 
 ## 1. Architecture Overview
 
-Traditionally, container challenges are accessed via `HOST:PORT` (e.g., `ctf.example.com:30001`). Subdomain routing allows access via unique URLs (e.g., `https://c-a1b2c3d4.ctf.example.com`) without exposing ports on the host server.
+Traditionally, container challenges are accessed via `HOST:PORT` (e.g., `challenges.example.com:30001`). Subdomain routing allows access via unique URLs (e.g., `https://c-1a2b3c4d5e6f7a8b.example.com`) without exposing ports on the host server.
 
 > [!NOTE]
 > **Why this architecture?**
@@ -10,18 +10,19 @@ Traditionally, container challenges are accessed via `HOST:PORT` (e.g., `ctf.exa
 > If exposing the real IP were acceptable, this could be much simpler. However, to protect the infrastructure from DDoS and direct attacks, we route all traffic through Cloudflare's Edge Network.
 
 **Traffic Flow:**
-1.  **User** visits `https://c-a1b2c3d4.example.com`
+1.  **User** visits `https://c-1a2b3c4d5e6f7a8b.example.com`
 2.  **Cloudflare DNS** resolves to Cloudflare Tunnel.
 3.  **Cloudflare Tunnel** forwards traffic to the `traefik` container.
-4.  **Traefik** reads the Host header (`c-a1b2c3d4.example.com`), looks up the active Docker container with the matching UUID label, and routes the request to that container's internal port.
+4.  **Traefik** reads the Host header (`c-1a2b3c4d5e6f7a8b.example.com`), finds the running container whose router label has that `Host(...)` rule, and routes the request to that container's internal port.
 
 It is crucial to understand that the **CTFd Plugin does NOT route traffic**. It only "tags" containers. The routing infrastructure (Traefik + Cloudflare) does the rest.
 
 ### Which ports get a subdomain
 
 Only **http** endpoints of a challenge's labelled ports are routed through
-Traefik. The first one gets `c-<id>.<base domain>`, every further one
-`c-<id>-<label>.<base domain>` (label lower-cased, `_` as `-`). **ssh**,
+Traefik. The first one gets `c-<id>.<base domain>` (`<id>` = 16 random hex
+characters), every further one `c-<id>-<label>.<base domain>` (label
+lower-cased, `_` as `-`). **ssh**,
 **tcp** and **https** endpoints are published on a host port as usual and
 shown as `ssh user@host -p PORT` / `nc host port` / `https://host:PORT/`,
 using the Connection Hostname setting. A challenge such as
@@ -36,7 +37,7 @@ links because TLS is terminated in front of Traefik (Cloudflare in this guide).
 
 | Component | Role | Description |
 | :--- | :--- | :--- |
-| **CTFd Plugin** | **Tagging** | Generates a subdomain (e.g., `c-abc12345`) and attaches Docker labels to the challenge container. Tell Docker: *"This container owns c-abc12345"*. |
+| **CTFd Plugin** | **Tagging** | Generates a subdomain (e.g., `c-1a2b3c4d5e6f7a8b`) and attaches Docker labels to the challenge container. Tell Docker: *"This container owns c-1a2b3c4d5e6f7a8b"*. |
 | **Traefik** | **Routing** | The "Traffic Cop". It listens to Docker events. When it sees a container with the label `traefik.http.routers...`, it dynamically creates a route for it. |
 | **Cloudflared** | **Ingress** | The "Tunnel". It safely exposes Traefik (port 80) to the public internet via Cloudflare Edge. |
 
@@ -56,7 +57,7 @@ The setup depends on where your challenges run:
 #### Scenario A: Local (All-in-One)
 If CTFd and challenges run on the **same server**:
 1.  Example compose file: [docker-compose.samehost.yml](./docker-compose.samehost.yml).
-2.  Ensure `traefik` and `ctfd` share the `ctfd-challenges`.
+2.  Ensure `traefik` is attached to the `ctfd-challenges` network (the challenge containers join it). CTFd itself does not need it: it drives Docker through the socket.
 3.  **Settings**: Traefik and Cloudflared must be running in this compose file.
 
 #### Scenario B: Remote (SSH)
@@ -70,7 +71,7 @@ If CTFd runs on Server A, but challenges run on **Server B**:
 
 *   **Traefik Version** (Both cases): Use `v2.11` (stable).
 *   **Docker API** (Both cases): Set `DOCKER_API_VERSION=1.45` environment variable for Traefik to work with modern Docker Engines (v25+).
-*   **Network**: All services (`ctfd`, `traefik`, challenge containers) must share a Docker network (e.g., `ctfd-challenges`).
+*   **Network**: `traefik` and the challenge containers must share a Docker network (e.g., `ctfd-challenges`). The plugin creates it if it is missing, but Traefik has to be attached to it.
 
 ### Step 2: Cloudflare Setup (Critical)
 
@@ -104,19 +105,23 @@ Go to **Admin Panel -> Containers -> Settings**:
 
 ## 4. How It Works Internally
 
-When a user starts a web challenge:
-1.  Plugin generates a UUID (e.g., `ac3fdbd9`).
-2.  Plugin formats subdomain: `c-ac3fdbd9`.
-3.  Plugin creates a Docker container with labels:
+When a user starts a challenge with an http endpoint:
+1.  Plugin generates 16 random hex characters (e.g., `1a2b3c4d5e6f7a8b`).
+2.  Plugin formats subdomain: `c-1a2b3c4d5e6f7a8b`.
+3.  Plugin creates the Docker container on the configured network with labels (one router and service per http endpoint; the router name is `ctfd-<first 8 characters of the instance UUID>-<label>`):
     ```yaml
     traefik.enable: "true"
-    traefik.http.routers.r1.rule: "Host(`c-ac3fdbd9.example.com`)"
+    traefik.docker.network: "ctfd-challenges"
+    traefik.http.routers.ctfd-99afa9d2-web.rule: "Host(`c-1a2b3c4d5e6f7a8b.example.com`)"
+    traefik.http.routers.ctfd-99afa9d2-web.entrypoints: "web"
+    traefik.http.routers.ctfd-99afa9d2-web.service: "ctfd-99afa9d2-web-service"
+    traefik.http.services.ctfd-99afa9d2-web-service.loadbalancer.server.port: "80"
     ```
 4.  Traefik detects the new container and creates a route.
-5.  Plugin returns the URL `https://c-ac3fdbd9.example.com` to the user.
+5.  Plugin returns the URL `https://c-1a2b3c4d5e6f7a8b.example.com/` to the user; ssh and tcp endpoints of the same challenge are still shown with the Connection Hostname and a host port.
 
-![CTFd Plugin Settings](./image-readme/sub-1.png)
-![CTFd Plugin Settings](./image-readme/sub-2.png)
+![Challenge window with a subdomain link for the web endpoint](./image-readme/sub-1.png)
+![The routed challenge page in the browser](./image-readme/sub-2.png)
 
 ## 5. Troubleshooting
 
@@ -139,5 +144,5 @@ When a user starts a web challenge:
 *   **Fix**: Add `DOCKER_API_VERSION=1.45` (or higher) to Traefik environment variables in `docker-compose.yml`.
 
 ### Settings Not Saving
-*   **Cause**: Frontend-Backend communication issue with unchecked checkboxes.
-*   **Fix**: Already patched in `assets/view.js` and template. Clear browser cache.
+*   **Cause**: Older versions of the settings page did not send unchecked checkboxes.
+*   **Fix**: The settings page now sends `false` for an unchecked *Enable Subdomain Routing*. Reload it without cache. Saving with routing enabled and an empty *Base Domain* is refused with a message.

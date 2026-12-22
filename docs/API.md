@@ -14,7 +14,8 @@ status unless noted otherwise.
 
 All player endpoints require a logged-in user (`@authed_only`), the CTF to be
 running (`@during_ctf_time_only`) and a verified email when verification is
-enabled. In team mode the user must belong to a team; instances are owned by
+enabled; `GET /running` only requires the login. In team mode the user must
+belong to a team (a user without one gets a 500); instances are owned by
 the **account** (team in team mode, user otherwise).
 
 Rate limits count per account (team in team mode, user otherwise), so
@@ -23,8 +24,9 @@ address. Each `POST` route also has a per-address ceiling against abuse
 (setting *Requests per Minute per Client Address*, default 300 per minute
 per route). Windows are fixed (one minute from the first request). A
 refused request gets `429` with `{"error": "Too many requests - please wait
-N seconds and try again.", "code": "rate_limited"}` and a `Retry-After: N`
-header. `503` answers (busy, Docker host unreachable) are not counted.
+N seconds and try again.", "message": "<same text>", "code": "rate_limited"}`
+and a `Retry-After: N` header. `503` answers (busy, Docker host unreachable)
+are not counted.
 
 ### `POST /request` — fetch (or reuse) an instance
 Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
@@ -32,9 +34,9 @@ Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
 Returns the existing instance if one is already running, otherwise creates
 one (subject to the per-account concurrent limit and the global provisioning
 throttle). Starts of one account run one at a time: a request that arrives
-while another start of the same challenge is in progress waits for it and
-gets that instance (`existing`); one for another challenge gets the limit
-message once the first instance runs.
+while another start of the same challenge is in progress waits for it (up to
+30 s) and gets that instance (`existing`); one for another challenge gets the
+limit message once the first instance runs.
 
 ```json
 {
@@ -52,8 +54,8 @@ message once the first instance runs.
     "info": "…",                        // the challenge's connection info text
     // older fields, kept for existing clients:
     "host": "…", "port": 30001,
-    "ports": {"80": 30001},            // or {"web:80": 30001} in compose mode
-    "type": "http",
+    "ports": {"80": 30001},            // or {"web:80": 30001} in compose mode (service:port)
+    "type": "http",                    // "url_list" with subdomain routing
     "urls": [{"port": 80, "url": "https://…"}]   // subdomain routing only
   },
   "expires_at": 1784184569000,          // ms epoch
@@ -78,18 +80,21 @@ Errors (JSON `{"error": "…"}`, the message is meant for the player):
 
 | Status | When |
 |--------|------|
-| 404 | Unknown, hidden or not-yet-visible challenge (also for `/restart`, `/renew`, `/info`) |
+| 400 | `challenge_id` missing (all `POST` routes) |
+| 404 | Unknown, hidden or not-yet-visible challenge (also for `/restart` and `/renew`) |
 | 403 | Prerequisites of the challenge not solved; concurrent-container limit reached (the message names the blocking challenges) |
 | 409 | Challenge already solved (unless *Allow starting a challenge again after it is solved* is on); renewal limit reached (`"Maximum renewals (1) reached"`); the instance was stopped (Terminate, Restart, expiry) before it finished starting: `"code": "stopped"`, nothing of it is left running |
-| 429 | Another start for the same account is in progress (`Retry-After: 3`); rate limit (`"code": "rate_limited"`, `Retry-After` = seconds left in the window) |
+| 429 | Another start for the same account was still in progress after waiting 30 s for it (`Retry-After: 3`, no `code`); rate limit (`"code": "rate_limited"`, `Retry-After` = seconds left in the window) |
 | 503 | Global provisioning throttle saturated: `"code": "busy"`, `Retry-After: 3` — ask again then (the challenge page does so by itself for up to two minutes); Docker host unreachable ("The challenge server cannot be reached right now"): `"code": "docker_unavailable"`, `Retry-After: 30` |
-| 400 | Other expected failures (e.g. image missing on the Docker host) |
-| 500 | Unexpected error; the message is generic, details are in the CTFd log |
+| 500 | Anything else, including an image missing on the Docker host or a container that dies right after start. `/request`, `/renew` and `/restart` answer with a generic message (`"Could not start the container - please try again, or contact an admin if it keeps failing."`, "renew" / "restart" for the others); the reason is in the CTFd log and, for a failed start, the provisioning-error alert |
 
 ### `GET /info/<challenge_id>` — current instance state
-Returns `{"status": "not_found"}` when there is no active instance (also
-after self-healing a dead container), otherwise the same shape as `/request`
-plus `"status": "running" | "provisioning"`.
+Not rate-limited. Returns `{"status": "not_found"}` when the account has no
+running or provisioning instance of the challenge (also after stopping one
+that has expired or whose container is gone), otherwise the same shape as
+`/request` with `"status": "running" | "provisioning"`. It does not check the
+challenge's visibility (it only ever returns the account's own instance);
+an unexpected failure is a `500` with the exception text.
 
 ### `POST /renew` — extend expiry
 Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
@@ -99,25 +104,34 @@ default 5 minutes) **on top of the remaining time**, up to `max_renewals`
 (the challenge's own value, else the global setting). Returns
 `{"success": true, "expires_at": <ms>, "renewal_count": <int>,
 "renewals_left": <int>, "max_renewals": <int>, "renew_minutes": <int>,
-"timeout_minutes": <int>}`; 409 once no renewal is left.
+"timeout_minutes": <int>}`; 404 `"No running container found"` without a
+running instance, 409 once no renewal is left.
 
 ### `POST /stop` — terminate the instance
 Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
 
-Idempotent: returns `{"success": true, "status": "already_stopped"}` when
-there is nothing to stop, and `{"success": true}` when another request is
-stopping the instance right now (it is stopped once). Stopping an instance
-that is still starting wins: the start ends with 409 `"code": "stopped"`.
+Acts on the account's newest instance of the challenge in state `running`,
+`pending`, `provisioning`, `stopping` or `error`; the challenge's visibility
+is not checked, so an instance of a challenge hidden meanwhile can still be
+stopped. Idempotent: returns `{"success": true, "status": "already_stopped"}`
+when there is nothing to stop, and `{"success": true}` when another request
+is stopping the instance right now (it is stopped once). Stopping an
+instance that is still starting wins: the start ends with 409
+`"code": "stopped"`. A failed stop is a `500` (`"Failed to stop container"`
+or the exception text).
 
 ### `POST /restart` — fresh instance, fresh flag
 Rate limit: 6/min per account. Body: `{"challenge_id": <int>}`
 
-Stops the current instance (its flag stops validating) and provisions a
-new one. Counts against the concurrent-container limit like `/request`.
-Response has the `/request` shape with `"status": "restarted"`.
+Checks first that the account may start the challenge (409 when it is
+solved and replays are off; nothing is stopped then), stops the current
+instance (its flag stops validating) and provisions a new one. Counts
+against the concurrent-container limit like `/request`. Response has the
+`/request` shape with `"status": "restarted"`.
 
 ### `GET /running` — challenges with an active instance
-Used by the board indicator. Returns `{"challenge_ids": [3, 7]}`.
+Used by the board indicator. Returns `{"challenge_ids": [3, 7]}`: challenges
+with a running or provisioning instance that has not expired.
 
 ## Admin API — `/admin/containers`
 
@@ -137,20 +151,22 @@ All endpoints require an admin session (`@admins_only`).
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /api/instances` | List instances. Query: `status`, `challenge_id`, `account_id`, `limit` (≤500). Returns `{"instances": [...]}`; each has `ports` and `endpoints` (same shape as the player API), `renewal_count`, and the challenge's effective `max_renewals` and `timeout_minutes` |
-| `POST /api/instances/<id>/stop` | Stop one instance |
-| `DELETE /api/instances/<id>` | Stop (if running) and delete the DB row |
-| `GET /api/instances/<id>/logs` | Last 500 container log lines: `{"logs": "…"}` |
-| `POST /api/bulk-delete` | Body `{"instance_ids": [..]}` — stop + delete many |
-| `POST /api/bulk/emergency-stop` | Stop **all** running/provisioning instances |
-| `POST /api/bulk/cleanup-solved` | Delete all `solved` rows |
+| `GET /api/instances` | List instances, newest first. Query: `status`, `challenge_id`, `account_id`, `limit` (default 100, at most 500). Returns `{"instances": [...]}` with `id`, `uuid`, `challenge_id`, `challenge_name`, `account_id`, `container_id`, `port`, `ports` and `endpoints` (same shape as the player API), `status`, `created_at`, `expires_at`, `stopped_at`, `renewal_count`, and the challenge's effective `max_renewals` and `timeout_minutes` |
+| `POST /api/instances/<id>/stop` | Stop one instance and keep the row (audit reason `admin`) |
+| `DELETE /api/instances/<id>` | Stop (if running) and delete the DB row — the dashboard's *Terminate & Delete* |
+| `GET /api/instances/<id>/logs` | Last 500 container log lines: `{"logs": "…"}`; 404 without a container id |
+| `POST /api/bulk-delete` | Body `{"instance_ids": [..]}` — stop (running/provisioning) + delete many; returns `{"success": true, "deleted": N}` |
+| `POST /api/bulk/emergency-stop` | Stop **all** running/provisioning instances; returns `{"success": true, "stopped": N}` |
+| `POST /api/bulk/cleanup-solved` | Delete all `solved` rows (no button on the dashboard) |
 | `POST /api/cleanup/expired` | Trigger the expired-instance sweep now |
 | `POST /api/cleanup/old` | Trigger the old-row cleanup now |
 
 ### Challenge testing (dry run)
 
 `POST /api/challenges/<challenge_id>/test` — provisions an instance under the
-admin's own account and returns:
+admin's own account (not counted against the concurrent-container limit; if
+the admin already has a live instance of the challenge, that one is
+returned) and returns:
 
 ```json
 {
@@ -161,18 +177,20 @@ admin's own account and returns:
   "timeout_minutes": 60,     // effective lifetime and renewal limit
   "max_renewals": 3,
   "flag": "CTF{…}",          // decrypted - admin only
-  "logs": "first 20 log lines"
+  "logs": "first log lines"  // last 20 lines one second after the start
 }
 ```
-Returns `500` with a diagnostic when the container dies right after start.
+Every failure is a `500` with the reason in `error` (missing image,
+container that dies right after start, busy provisioning slots, …). In
+team mode the admin must be on a team (`400` otherwise).
 
 ### Docker & images
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /api/docker/health` | Connection status + daemon info |
-| `GET /api/images` | Image tags available on the Docker host |
-| `POST /api/images/pull` | Body `{"image": "name:tag"}` — starts a **background** pull; returns `{"success": true, "status": "pulling", …}`. Untagged references pull `:latest` |
+| `GET /api/docker/health` | `{"connected": true, "docker_version", "api_version", "server_info": {…}, "socket"}`; while disconnected `{"connected": false, "error", "last_error", "retry_in_seconds", "socket"}` |
+| `GET /api/images` | Image tags available on the Docker host: `{"images": [...]}` (`503` while the host is unreachable) |
+| `POST /api/images/pull` | Body `{"image": "name:tag"}` — starts a **background** pull; returns `{"success": true, "status": "pulling", …}`. Untagged references pull `:latest`. `400` without an image name or while Docker is not connected |
 | `GET /api/images/pull-status?image=…` | `{"status": "pulling" \| "done" \| "error" \| "unknown", "detail": "…", "started_at": "…"}` |
 
 ### Configuration
@@ -186,8 +204,8 @@ Returns `500` with a diagnostic when the container dies right after start.
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /api/stats` | Counters: instances by status, attempts, cheats, docker connectivity |
-| `GET /api/cheats` | Recent cheat attempts (JSON) |
+| `GET /api/stats` | Counters: `total_instances`, `running`, `stopped`, `solved`, `error`, `total_attempts`, `cheat_attempts`, `docker_connected` |
+| `GET /api/cheats` | Recent cheat attempts: `{"cheats": [...]}`. Query: `limit` (default 100, at most 500) |
 | `GET /audit/export` | Audit log as CSV — honours the same filters as the audit page (≤10 000 rows) |
 | `GET /cheats/export` | Cheat log as CSV (≤10 000 rows) |
 | `POST /api/notifications/test` | Body `{"type": "connection" \| "demo_cheat" \| "demo_error", "url": "…"}` — test the Discord webhook |

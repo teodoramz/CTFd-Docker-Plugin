@@ -16,7 +16,9 @@ correct flags, hardening and limits.
 `Admin → Challenges → Create Challenge → type: container`
 
 1. **Basics** — name, category, description, state.
-2. **Docker** — image **with tag** (`nginx:latest`, not `nginx`); **Ports**
+2. **Docker** — **Image**, picked from the images present on the Docker host
+   (pull a missing one first, Settings → Pull Docker Image); **Connect
+   type**, the default protocol for ports written without one; **Ports**
    (see [Labelled ports](#labelled-ports)); **SSH Username** for ssh ports;
    optional command (supports the `{FLAG}` placeholder). Or fill
    **Docker Compose** instead (ignores image and ports above).
@@ -67,13 +69,14 @@ Rules:
 
 ## Instance lifetime
 
-By default every instance lives for the global **Container Timeout** and can
-be extended **Max Renewals** times (Settings). A challenge can set its own:
+By default every instance lives for the global **Default Container Timeout**
+and can be extended **Default Max Renewals** times (Settings). A challenge
+can set its own in the **Instance Lifetime** section:
 
 | Field | Meaning | Empty or 0 |
 |-------|---------|------------|
-| Instance lifetime (minutes) | minutes from start to automatic stop, 1–10080 | global Container Timeout |
-| Max renewals | how often a player may press "Extend", 1–1000 | global Max Renewals |
+| Lifetime (minutes) | minutes from start to automatic stop, 1–10080 | global Default Container Timeout |
+| Max Renewals | how often a player may press "Extend", 1–1000 | global Default Max Renewals |
 
 The challenge's values are used everywhere: the expiry of new instances, the
 "Extend" button (it shows the extensions left and is disabled at the limit),
@@ -83,6 +86,7 @@ instances keep the expiry they were started with; a changed lifetime applies
 to the next start. Because 0 means "global", a challenge cannot forbid
 renewals while the global setting allows them.
 
+## Flag pattern
 
 | Pattern | Result |
 |---------|--------|
@@ -235,7 +239,7 @@ shows the same message.
 | Column | Notes | Default |
 |--------|-------|---------|
 | `name`, `category` | required | — |
-| `image` | required unless `compose_yaml` is set; must include a tag | — |
+| `image` | required unless `compose_yaml` is set; must already be on the Docker host (without a tag Docker uses `:latest`) | — |
 | `description` | | empty |
 | `port_spec` | labelled ports, quoted: `"terminal:7681:http, ssh:22:ssh"`; older files with `internal_port` / `internal_ports` still import | 22 |
 | `ssh_username` | user in the players' ssh command | ctf |
@@ -263,9 +267,12 @@ capture the flag once yourself.
 
 ## Common pitfalls
 
-- **Image without a tag** → rejected at creation/instance time.
-- **Image not pulled on the Docker host** → instance fails fast; pull via
-  Settings → Pull Docker Image.
+- **Image without a tag** → a single-image challenge uses `:latest`, which
+  must then be the tag on the Docker host; compose services are refused
+  without a tag. Give a tag.
+- **Image not pulled on the Docker host** → instance fails fast (players
+  get a generic error, the dry run shows the reason); pull via Settings →
+  Pull Docker Image.
 - **Container exits at start** → usually capabilities (see above) or a
   command that terminates; the dry run shows the logs.
 - **Flag not in the container** → the plugin only *delivers* `$FLAG`; the

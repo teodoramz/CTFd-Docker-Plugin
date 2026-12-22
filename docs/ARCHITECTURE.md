@@ -71,13 +71,14 @@ stateDiagram-v2
     [*] --> pending: create_instance()
     pending --> provisioning: DB record committed
     provisioning --> running: container(s) up + startup verified
-    provisioning --> error: image missing / crash on start / throttle
-    running --> stopping: stop requested
+    provisioning --> error: image missing / crash on start
+    pending --> error: stuck past its expiry (recover_stale)
     pending --> stopping: stop during the start
-    provisioning --> stopping: stop during the start
-    stopping --> stopped: docker stop confirmed
-    running --> solved: correct flag submitted
-    running --> stopped: expired / died (reconcile)
+    provisioning --> stopping: stop during the start / stuck 10 min
+    running --> stopping: Terminate, Restart, expiry, correct flag, died, admin
+    error --> stopping: stop requested
+    stopping --> stopped: containers removed
+    stopping --> solved: stop after a correct flag
     stopping --> error: docker stop failed
     error --> [*]: cleanup_old (1h)
     stopped --> [*]: cleanup_old (24h)
@@ -107,20 +108,25 @@ Notes:
 ## Provisioning Flow
 
 1. **Guards**: challenge exists, not already solved (unless the setting
-   `allow_start_after_solve` is on, `utils/access.py`), per-account
-   concurrent limit (user route), **global provisioning throttle**
-   (semaphore, `max_concurrent_provisions`, default 4). `expires_at` is
-   start + the challenge's lifetime (`utils/lifetime.py`: its own value when
-   set, else `default_timeout`).
+   `allow_start_after_solve` is on, `utils/access.py`), Docker host
+   reachable (503 otherwise). Then, under the account's start lock: the
+   live instance of the challenge is returned if there is one, the
+   per-account concurrent limit (player routes; not the admin dry run), and
+   the **global provisioning throttle** (a counter per worker,
+   `max_concurrent_provisions`, default 4), which answers "busy" before any
+   row is created. `expires_at` is start + the challenge's lifetime
+   (`utils/lifetime.py`: its own value when set, else `default_timeout`).
 2. **Flag**: generated (`FlagService`), encrypted on the instance, hashed for
    lookup; random-mode flags also get a `ContainerFlag` row for anti-cheat.
-3. **Ports**: allocated from the configured range; a short Redis lock (60s)
+3. **Ports**: allocated from the configured range; a short Redis lock (120 s)
    covers the window between allocation and DB commit; long-term ownership is
    derived from active instance rows.
 4. **Container(s)**:
    - *Single-image mode*: one container on the shared `ctfd-isolated`
      network (ICC disabled — instances cannot reach each other), or the
-     Traefik network when subdomain routing is enabled.
+     Traefik network (`subdomain_network`, default `ctfd-challenges`, created
+     if missing) when subdomain routing is enabled and the challenge has an
+     http endpoint.
    - *Compose mode*: a **dedicated bridge network** `ctfd-inst-<uuid8>` is
      created; services start in `depends_on` order, each with a network
      alias equal to its service name (service discovery via Docker DNS).
@@ -146,11 +152,13 @@ settings page (background thread + status polling).
 
 | Label | Meaning |
 |-------|---------|
-| `ctfd.managed=true` | Created by this plugin |
+| `ctfd.managed=true`, `ctfd.plugin=containers` | Created by this plugin |
 | `ctfd.deployment` | ID of this CTFd deployment (multi-CTFd on one Docker host) |
 | `ctfd.instance_uuid` | Owning instance |
 | `ctfd.challenge_id` / `ctfd.account_id` | Ownership metadata |
+| `ctfd.expires_at` | Expiry (Unix time) at creation |
 | `ctfd.service` | Compose service name (compose mode only) |
+| `traefik.*` | Router and service per http endpoint (subdomain routing only, see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md)) |
 
 `list_managed_containers()` filters on `ctfd.managed` **and** the deployment
 ID, so reconciliation can never touch another deployment's containers. It
@@ -176,10 +184,10 @@ Per-instance networks carry the same labels.
 | Job | Interval | What it does |
 |-----|----------|--------------|
 | `cleanup_expired` | 1 min | Stops instances whose `expires_at` passed (Redis backup path) |
-| `recover_stale` | 1 min | Fails instances stuck in `pending` (>5 min) or `provisioning` (>10 min); retries a stop that began more than 5 min ago and is still `stopping` (never one in progress) |
+| `recover_stale` | 1 min | Marks `pending` rows older than 5 min whose expiry has passed as `error`; stops instances stuck in `provisioning` for more than 10 min (reason `stale`); retries a stop that began more than 5 min ago and is still `stopping` (never one in progress) |
 | `reconcile_docker` | 1 min | DB ⇄ Docker sync: instances with missing containers → `died`; orphaned containers/networks → removed. Compose instances count **all** services — one dead service marks the whole instance died. A failed listing skips the run; an instance is `died` only after two listings in a row miss it and a lookup by id confirms it (`utils/reconcile.py`) |
-| `infra_check` | 1 min | Discord alerts: Docker unreachable, port pool ≤5% free (15-min cooldown per alert type) |
-| `cleanup_old` | 1 h | Deletes `stopped` rows older than 24h and `error` rows older than 1h |
+| `infra_check` | 1 min | Discord alerts: Docker unreachable, port pool ≤5% free, at least 5 ports (15-min cooldown per alert type) |
+| `cleanup_old` | 1 h | Deletes `stopped` rows stopped more than 24h ago and `error` rows created more than 1h ago (`solved` rows are kept) |
 
 Every gunicorn worker schedules the jobs; a Redis lease per job
 (`containers:job:<id>`, `utils/joblock.py`) lets one worker run it, and the

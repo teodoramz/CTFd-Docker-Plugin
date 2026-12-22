@@ -10,16 +10,16 @@ Operating the plugin before and during a CTF. For installation see the
 |---------|---------|---------|
 | Docker Connection Type | `local` (socket mount) or `ssh` (remote host; the plugin writes the key, `known_hosts` and an SSH config alias for you) | local |
 | Connection Hostname | Host/IP shown to players in connection info. **Must be a different domain/IP than CTFd itself** — see the cookie-theft warning in the README | localhost |
-| Container Expiration | Instance lifetime in minutes; a challenge's own **Instance lifetime** wins | 60 |
-| Default Max Renewals | How many extensions a player gets; a challenge's own **Max renewals** wins | 3 |
+| Default Container Timeout | Instance lifetime in minutes (1–10080); a challenge's own **Lifetime** wins | 60 |
+| Default Max Renewals | How many extensions a player gets (0–1000); a challenge's own **Max Renewals** wins | 3 |
 | Renewal Length | Minutes one "Extend" adds (1–1440) | 5 |
-| Port Range | Host ports allocated to instances | 30000–31000 |
-| Max Concurrent Containers (per User/Team) | Per-account instance cap; the error message tells players which challenges hold their slots | 3 |
+| Port Range | Host ports allocated to instances (1024 or higher) | 30000–31000 |
+| Max Concurrent Containers (per User/Team) | Per-account instance cap (1–1000); the error message tells players which challenges hold their slots | 3 |
 | Max Simultaneous Provisions (global) | How many containers the platform starts at once (1–1000); extra requests are answered "busy" and the challenge page waits in a queue, asking again every 3–5 s for up to two minutes. Protects the Docker host at CTF start. Counted per gunicorn worker: with 2 workers up to twice this many start at once | 4 |
 | Requests per Minute per Client Address | Ceiling against abuse for start, extend, restart and stop, per action and client address (10–100000). The real limits are per user (team in team mode): 10 per minute per action, 6 restarts; "busy" answers count against neither. Keep it well above the number of players behind one school address | 300 |
 | Max Memory / Max CPU | Global resource defaults (per-challenge overrides win) | 512m / 0.5 |
-| Subdomain routing | Traefik-based subdomains for the http endpoints of a challenge (ssh/tcp/https endpoints keep host ports) — see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md) | off |
-| Discord Webhook | Receives cheat alerts, provisioning errors and infrastructure alerts; test buttons included. Must be an `https://discord.com/api/webhooks/...` URL | empty |
+| Subdomain Routing | Traefik-based subdomains for the http endpoints of a challenge (ssh/tcp/https endpoints keep host ports); needs a Base Domain, Docker Network Name defaults to `ctfd-challenges` — see [SUBDOMAIN_INFO.md](../SUBDOMAIN_INFO.md) | off |
+| Discord Webhook URL | Receives cheat alerts, provisioning errors and infrastructure alerts; *Test Connection*, *Demo Cheat* and *Demo Error* buttons send sample messages. Must be an `https://discord.com/api/webhooks/<id>/<token>` URL | empty |
 | Auto-ban on Flag Reuse | `off`, `submitter` or `both` — see Cheat Log below | off |
 | Allow starting a challenge again after it is solved | Lets a team replay a solved challenge — see [Replays after a solve](#replays-after-a-solve) | off |
 
@@ -79,26 +79,38 @@ infrastructure alert is sent per 15 minutes. No CTFd restart is needed.
 
 Instance creation **fails fast** if the image is missing on the Docker host;
 nothing is pulled mid-request (a pull inside a web request would freeze
-platform workers). Use the **Pull Docker Image** card on the Settings page —
-the pull runs in a background thread and the card polls until done/error.
-Bulk alternative: `docker pull` directly on the Docker host.
+platform workers). The player gets a generic "Could not start the container"
+error; the reason ("Docker image … is not available on the Docker host")
+is in the CTFd log, the Discord provisioning-error alert and the dry run.
+Use the **Pull Docker Image** card on the Settings page — the pull runs in a
+background thread and the card asks for its status every 2 s until it is
+done or failed. The card stops watching after 5 minutes; the pull itself
+goes on. Without a tag, `latest` is pulled. Bulk alternative: `docker pull`
+directly on the Docker host.
 
 ## Dashboard — `Admin → Containers → Instances`
 
 - **Health cards**: Running now · Total instances · Errors in the last hour
-  (with successful-start count) · Free ports. A red banner appears when the
-  port pool drops under ~10% or errors exceed 5/hour — both mean players are
-  about to have a bad time; widen the port range or check images/Docker.
-- **Filters**: search by team/user/container id, filter by challenge and
-  status. Auto-refreshes every 15 s.
-- **Per-instance actions**: view logs, stop, delete (stop + remove the DB
-  row). Bulk: select + delete.
-- **Emergency Stop**: immediately stops *all* running containers (rows are
-  kept as `stopped`). Use when the Docker host is melting.
-- **Cleanup solved**: deletes all `solved` rows.
-- The **Time** column shows the instance's renewals as `used/limit` and the
+  (with successful-start count) · Free ports / total. A red banner appears
+  when 10% of the port pool or less is free (at least 5 ports) or there were
+  5 or more errors in the last hour — both mean players are about to have a
+  bad time; widen the port range or check images/Docker.
+- **Filters**: search by team/user name or container id, filter by
+  challenge and status. The status filter starts on **running**; pick
+  another status (or none) to see stopped, solved or error rows. 20 rows per
+  page; the page reloads itself every 15 s.
+- **Per-instance action**: *Terminate & Delete* (trash button, on running
+  and provisioning rows) stops the container and removes the row. Bulk:
+  tick rows + **Delete Selected**. Container logs, a stop that keeps the row
+  and deleting all `solved` rows are available through the
+  [admin API](API.md#instances) only.
+- **Emergency Stop**: immediately stops *all* running and provisioning
+  instances (rows are kept as `stopped`). Use when the Docker host is melting.
+- The **Time** column shows when the instance was created and when it
+  expires (`hh:mm dd/mm`, browser time zone), its renewals as `used/limit` and the
   lifetime in minutes, marked `(challenge)` when the challenge overrides the
-  global setting.
+  global setting. The **Ports** column lists each endpoint as label,
+  protocol and host port.
 
 ### Testing a challenge (dry run)
 
@@ -172,17 +184,17 @@ With a Discord webhook configured you receive:
 - **Flag reuse detected** — submitter, flag owner, challenge, a `sha256:` prefix of the flag (matching the audit log; the flag itself is never sent) and the action taken
 - **Container provisioning errors**
 - **Infrastructure alerts** (checked every minute, max one per type per
-  15 min): Docker daemon unreachable · port pool ≤ 5% free
+  15 min): Docker daemon unreachable · port pool ≤ 5% free (at least 5 ports)
 
 ## What runs in the background
 
 | Job | Every | Purpose |
 |-----|-------|---------|
 | Expired cleanup | 1 min | Backup for the precise Redis-based expiry |
-| Stale recovery | 1 min | Frees instances stuck in `pending`/`stopping` (5 min) or `provisioning` (10 min) |
+| Stale recovery | 1 min | Retries a stop stuck in `stopping` for 5 min; marks a `pending` row older than 5 min whose lifetime has passed as `error`; stops an instance stuck in `provisioning` for 10 min (reason `stale`) |
 | Docker reconcile | 1 min | Marks instances whose container(s) died, removes orphaned containers and per-instance networks |
 | Infra check | 1 min | The Discord infrastructure alerts above |
-| Old-row cleanup | 1 h | Deletes `stopped` rows >24 h and `error` rows >1 h |
+| Old-row cleanup | 1 h | Deletes `stopped` rows stopped >24 h ago and `error` rows created >1 h ago; `solved` rows are kept |
 
 With several gunicorn workers every worker schedules these jobs, but a
 Redis lease per job lets one worker run it (the worker that holds the lease
@@ -213,12 +225,12 @@ treated as belonging to the local deployment.
 
 | Symptom | Likely cause / fix |
 |---------|--------------------|
-| "Docker image … is not available on the Docker host" | Pull the image (Settings → Pull Docker Image); tags are required |
+| "Docker image … is not available on the Docker host" (CTFd log, provisioning-error alert, dry run; players see "Could not start the container") | Pull the image (Settings → Pull Docker Image) under exactly the name the challenge uses; an image without a tag means `:latest` |
 | "Container failed to start: … last logs: …" | The image can't run with the challenge's hardening — usually missing capabilities (e.g. nginx needs `CHOWN,SETUID,SETGID,NET_BIND_SERVICE`), a bad command, or `Read-only file system` with a read-only root filesystem (add the directory to the tmpfs mounts). The dry run shows the same diagnostics |
 | "Capabilities: not allowed: …" when saving or importing | The challenge asks for a capability outside the allowed list or a misspelt one; the message lists the allowed set — see [CHALLENGE_AUTHORING.md](CHALLENGE_AUTHORING.md#security--capabilities) |
 | "Starting... you are in the queue" on the challenge page, or "The platform is starting many containers right now" | Global provision throttle engaged — expected under load; the page asks again by itself for up to two minutes. Raise *Max Simultaneous Provisions* if the Docker host has headroom |
 | "Too many requests - please wait N seconds" | The player's own limit (10 per minute per action, 6 restarts) or, for a whole class behind one address, *Requests per Minute per Client Address* |
 | "You have reached the maximum number of concurrent containers" | Player hit the per-account cap; the message names the blocking challenges |
-| Players report dead connection info | Should self-heal ≤1 min (reconcile) or on modal reopen; if persistent, check `GET /admin/containers/api/docker/health` |
-| Expiry not precise (only minute-level) | Redis keyspace notifications unavailable — ensure `--notify-keyspace-events Ex` and that `REDIS_URL` points at the DB the plugin uses; the 1-min poller still guarantees cleanup |
+| Players report dead connection info | Should self-heal within about two minutes (reconcile) or on modal reopen; if persistent, check `GET /admin/containers/api/docker/health` |
+| Expiry not precise (only minute-level) | Redis keyspace notifications unavailable. The plugin turns them on itself (`CONFIG SET notify-keyspace-events Ex`) and logs a warning when Redis refuses; then start Redis with `--notify-keyspace-events Ex`, and check that `REDIS_URL` points at the DB the plugin uses. The 1-min poller still guarantees cleanup |
 | Port pool exhausted | Widen the range in Settings (applies immediately) |

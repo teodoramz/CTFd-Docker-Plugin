@@ -23,11 +23,11 @@ A comprehensive CTFd plugin that enables dynamic Docker container challenges wit
 - **Self-Healing**: Every minute the plugin reconciles the database with Docker — dead containers are cleaned up, orphaned containers are removed, stuck instances are recovered
 - **Player Controls**: Fetch / Extend / **Restart** / Terminate buttons on the challenge page, with copy-to-clipboard for connection commands
 - **Board Indicator**: Challenge tiles with a running instance get a colored outline + pulsing dot on the challenges page
-- **Resource Control**: Global limits for CPU, memory and process count, with optional **per-challenge overrides**
+- **Resource Control**: Global limits for CPU and memory with optional **per-challenge overrides**, and a per-challenge process limit (default 100)
 - **Provisioning Throttle**: Caps how many containers start simultaneously (protects the Docker host from start-of-CTF stampedes)
-- **Labelled Ports**: One challenge can expose several ports, each with a label and a protocol (`terminal:7681:http, ssh:22:ssh, web:80:http`); players get one row per endpoint, in the order the admin wrote them: an "open" link for http/https, a copyable `ssh user@host -p PORT` for ssh, `nc host port` for tcp
+- **Labelled Ports**: One challenge can expose several ports, each with a label and a protocol (`terminal:7681:http, ssh:22:ssh, web:80:http`); players get one row per endpoint, in the order the admin wrote them: the URL as a link for http/https, a copyable `ssh user@host -p PORT` for ssh, `nc host port` for tcp
 - **Port Management**: Automatic port allocation (random order, so a freed port is not handed out again right away) with Redis locking
-- **Custom Naming**: Containers named as `challengename_accountid_uuid` for easy identification
+- **Custom Naming**: Containers named as `challengename_accountid_uuid8` (first 8 characters of the instance UUID) for easy identification
 - **Multi-Deployment Safe**: Every container is stamped with a deployment ID, so multiple CTFd instances can share one Docker host
 - **Subdomain routing**: Generate a subdomain for each http endpoint of a challenge (ssh/tcp endpoints stay on host:port). Read more [here](./SUBDOMAIN_INFO.md)
 
@@ -164,36 +164,35 @@ This plugin implements a **Hybrid Network Isolation** strategy to balance securi
 Every challenge container starts with:
 - **All capabilities dropped** (`cap_drop=ALL`) — re-add only what the image needs, from a server-side whitelist
 - **no-new-privileges** security option
-- **Memory / CPU / PIDs limits** (global defaults, per-challenge overrides)
+- **Memory / CPU limits** (global defaults, per-challenge overrides) and a **PIDs limit** (per challenge, default 100)
 - Optional **read-only root filesystem** with **tmpfs mounts** for the directories the image writes to (e.g. `/tmp:size=16m, /run`)
 
 Typical SSH challenge capabilities: `CHOWN,SETUID,SETGID,SYS_CHROOT,AUDIT_WRITE`. Allowed: `AUDIT_WRITE, CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, KILL, NET_ADMIN, NET_BIND_SERVICE, NET_RAW, SETGID, SETUID, SYS_ADMIN, SYS_CHROOT, SYS_PTRACE`. A challenge asking for anything else (a typo, `SYS_MODULE`, `ALL`, ...) is refused when it is saved — in the forms, the CSV import, the API and compose `cap_add` — with the reason. See [Security & capabilities](./docs/CHALLENGE_AUTHORING.md#security--capabilities).
 
 ## Configuration
 
-Access admin panel: **Admin → Plugin → Containers → Settings**
+Access admin panel: **Admin → Plugins → Containers → Settings**
 
 ![](./image-readme/settings.png)
 
 ### Global Settings
 - **Docker Connection Type**:
-   - Local Docker: Auto connect with `unix://var/run/docker.sock` (must be add volumes at step 1 on Installation section)
-   - Remote SSH: set hostname, port, user, key and add the target server public key to know hosts file
+   - Local Docker: Auto connect with `unix://var/run/docker.sock` (needs the socket volume from step 2 of the Installation section)
+   - Remote SSH: set hostname, port, SSH user, private key and the remote server's known_hosts entry (`ssh-keyscan -p PORT host`)
    ![](./image-readme/sshconfig.png)
-- **Connection Hostname**: **CRITICAL - Set to separate domain/IP** (see Security above)
-- **Container Timeout**: Minutes before auto-expiration (default: 60); a challenge can set its own
-- **Max Renewals**: How many times users can extend (default: 3); a challenge can set its own
+- **Connection Hostname (for users)**: **CRITICAL - Set to separate domain/IP** (see Security above)
+- **Default Container Timeout**: Minutes before auto-expiration (default: 60); a challenge can set its own
+- **Default Max Renewals**: How many times users can extend (default: 3); a challenge can set its own
 - **Renewal Length**: Minutes one "Extend" adds (default: 5)
 - **Allow starting a challenge again after it is solved** (default: off): lets a team replay a solved challenge; its flags then answer "already solved" (no second solve, no points, no false cheat alerts)
-- **Port Range**: Starting port for container mapping (default: 30000)
+- **Port Configuration**: first and last host port for instances (default: 30000–31000)
 - **Max Concurrent Containers (per User/Team)**: default 3
 - **Max Simultaneous Provisions (global)**: how many containers the platform starts at once (default: 4, 1-1000); extra requests are answered "busy" and the challenge page waits in a queue ("Starting... you are in the queue"), asking again every few seconds for up to two minutes
 - **Requests per Minute per Client Address** (default: 300, 10-100000): ceiling against abuse for starting, extending, restarting and stopping instances, per action and client address. The real limits are per user (team in team mode): 10 starts, extensions and stops and 6 restarts per minute, so a class behind one school address is not throttled as a whole. "Busy" answers count against neither
-- **Resource Limits** (global defaults, can be overridden per challenge):
-  - Memory: Default `512m`
-  - CPU: Default `0.5` cores
-  - PIDs: Default `100` processes
-- **Discord Webhook**: alerts for cheat detections, provisioning errors and infrastructure problems
+- **Max Memory / Max CPUs per Container** (global defaults, can be overridden per challenge): `512m` and `0.5` cores
+- **Auto-ban on Flag Reuse** (default: off): see [Cheat Log](./docs/ADMIN_GUIDE.md#cheat-log--admin--containers--cheat-logs)
+- **Discord Webhook URL**: alerts for cheat detections, provisioning errors and infrastructure problems
+- **Subdomain Routing (Traefik)** (default: off): see [Subdomain Routing](./SUBDOMAIN_INFO.md)
 
 ### Pulling Images
 
@@ -212,17 +211,19 @@ Challenge images must be present on the Docker host **before** instances can sta
    - State (visible/hidden)
 
 3. **Configure Docker:**
-   - **Image**: Docker image with tag (e.g., `nginx:latest`, `ubuntu:20.04`)
+   - **Image**: chosen from the images present on the Docker host (pull missing ones first, see above)
+   - **Connect type**: the protocol used for ports written without one
    - **Ports**: what the container exposes, as a comma-separated list of `label:port:protocol`, e.g. `terminal:7681:http, ssh:22:ssh, web:80:http`. Protocols: `http`, `https`, `ssh`, `tcp`. Labels are short (up to 20 characters; underscores are shown as spaces). The older forms still work: `80`, `80,22`, `80:http` or `web:80` (missing parts default from the port and the connect type). See [Labelled ports](./docs/CHALLENGE_AUTHORING.md#labelled-ports)
    - **SSH Username**: user shown in the `ssh user@host -p PORT` command of ssh ports (default `ctf`)
    - **Command**: Optional startup command
 ![alt text](./image-readme/docker.png)
 
-4. **Resource Limits (optional):** per-challenge Memory / CPU / PIDs overrides — leave empty to use the global defaults
+4. **Resource Limits (optional):** per-challenge Memory / CPU overrides — leave empty to use the global defaults — and Max Processes (PIDs, default 100)
 
 5. **Instance Lifetime (optional):** per-challenge lifetime in minutes and max renewals — empty or 0 = the global settings (shown as placeholders). See [Instance lifetime](./docs/CHALLENGE_AUTHORING.md#instance-lifetime)
 
 6. **Security & Privileges:** drop-all-capabilities toggle, capabilities to re-add (from the allowed list), no-new-privileges toggle, read-only root filesystem and tmpfs mounts
+![](./image-readme/create-limits.png)
 
 7. **Set Flag Pattern:**
    - Static: `CTF{my_static_flag}`
@@ -300,10 +301,10 @@ Web Terminal Lab,Pwn,Terminal and SSH,mylab:1.0,"terminal:7681:http, ssh:22:ssh,
 | `tmpfs` | Writable tmpfs mounts, quoted: `"/tmp:size=16m, /run"` | empty |
 | `compose_yaml` | Multi-container definition (quoted multi-line YAML) | empty |
 
-**⚠️ IMPORTANT:** Docker image MUST include version tag (`:latest`, `:20.04`, etc.) and must already be pulled on the Docker host — images are not pulled automatically at instance start (use the Pull Docker Image card in Settings).
+**⚠️ IMPORTANT:** the Docker image must already be pulled on the Docker host — images are not pulled automatically at instance start (use the Pull Docker Image card in Settings). Give the tag the image has there; without one Docker uses `:latest` (compose services must have a tag).
 
-3. **Upload CSV** and wait for import to complete
-4. **Check results**: Success/error messages will be displayed
+3. **Upload CSV** and wait for import to complete: each row is created in turn, with a progress bar
+4. **Check results**: a refused row is listed with its number and the reason, the other rows are created; when every row succeeds the page moves on to Admin → Challenges after 3 seconds
 
 A downloadable template is available on the Import page, and a ready-to-edit `sample_import.csv` ships with the plugin. The Import page also exports all existing container challenges in this format (`/admin/containers/export-challenges`), ready to import into another CTFd.
 
@@ -336,7 +337,7 @@ Before the CTF starts, validate every challenge from **Admin → Containers → 
 
 ### Container Lifecycle
 
-- **Initial Timeout**: The challenge's own lifetime, else the global Container Timeout (default: 60 minutes)
+- **Initial Timeout**: The challenge's own lifetime, else the global Default Container Timeout (default: 60 minutes)
 - **Extend**: Users can extend by the configured renewal length (default 5 minutes), added on top of the remaining time, up to the challenge's max renewals (else the global limit); the button shows how many extensions are left
 - **Restart**: Stops the current instance and provisions a fresh one with a **new flag**
 - **Auto-Expire**: Container killed exactly at expiration time
@@ -361,16 +362,18 @@ Access: **Admin → Containers → Instances**
 
 ![ss_4](./image-readme/ss_4.png)
 
-- **Real-time Status**: Running containers
+- **Filters**: search by team/user name or container id, challenge, status (shows running instances until another status is picked)
 - **Auto-Reload**: Dashboard refreshes every 15 seconds
 - **Manual Refresh**: Button to force immediate update
 - **Challenge Dry Run**: test any challenge and see its flag/logs (see Creating Challenges above)
 - **Container Info**:
-  - Challenge name
+  - Challenge name and short container id
   - Team/User (clickable links)
-  - Endpoints (label, protocol, port)
-  - Expiry countdown
-  - Actions (stop, delete, logs)
+  - Status
+  - Created and expiry time, renewals used and the lifetime
+  - Endpoints (label, protocol, host port)
+  - Action: *Terminate & Delete* (running and provisioning rows)
+- **Bulk actions**: *Delete Selected* (stop + delete the ticked rows) and *Emergency Stop* (stop every running or provisioning instance, rows kept). Logs and a stop that keeps the row are in the [admin API](./docs/API.md#instances)
 
 ### Cheat Detection
 
@@ -384,8 +387,9 @@ Shows all detected flag-sharing attempts with:
 - Flag hash
 - Original owner
 - Second submitter
-- Whether an account was banned (only when auto-ban is enabled)
-- **Export CSV** button
+- **Refresh** and **Export CSV** buttons
+
+The submitter only sees "Incorrect". Whether an account is banned depends on *Auto-ban on Flag Reuse* in Settings; the audit entry records the policy and any banned accounts.
 
 ### Audit Log
 

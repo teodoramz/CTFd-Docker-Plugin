@@ -3,6 +3,7 @@ Admin Routes - Container management for admins
 """
 import logging
 import os
+import time
 
 from flask import Blueprint, request, jsonify, render_template, session
 from CTFd.utils.decorators import admins_only
@@ -12,8 +13,8 @@ from ..models.challenge import ContainerChallenge
 from ..models.flag import ContainerFlagAttempt
 from ..models.audit import ContainerAuditLog
 from ..models.config import ContainerConfig
-from .user import serialize_connection
-from ..utils.errors import DockerUnavailable
+from .user import error_response, serialize_connection
+from ..utils.errors import ContainerError, DockerUnavailable
 from CTFd.utils.security.auth import generate_nonce
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,21 @@ def set_services(d_service, c_service, a_service, f_service=None):
     container_service = c_service
     anticheat_service = a_service
     flag_service = f_service
+
+
+def _cheat_accounts(logs):
+    """
+    {account id: Teams | Users row} for the submitters and flag owners of
+    cheat log entries. Account ids are team ids in team mode and user ids in
+    user mode; the same number is another account in the other table.
+    """
+    from CTFd.utils import get_config
+    from CTFd.models import Teams, Users
+    Account = Teams if get_config('user_mode') == 'teams' else Users
+    ids = {i for log in logs for i in (log.account_id, log.flag_owner_account_id) if i}
+    if not ids:
+        return {}
+    return {account.id: account for account in Account.query.filter(Account.id.in_(ids)).all()}
 
 
 # ============================================================================
@@ -248,40 +264,20 @@ def settings():
 @admins_only
 def cheats():
     """Cheat detection logs"""
-    from CTFd.models import Users, Teams
-    
+    from CTFd.utils import get_config
+
     # Get all cheat attempts (flag reuse) with relationships loaded
     cheat_logs = ContainerFlagAttempt.query.filter(
         ContainerFlagAttempt.is_cheating == True
     ).order_by(ContainerFlagAttempt.timestamp.desc()).all()
-    
-    # Load owner info (user or team) for each log
-    for log in cheat_logs:
-        # Get submitter info
-        submitter_user = Users.query.filter_by(id=log.user_id).first()
-        if submitter_user:
-            log.submitter_team = Teams.query.filter_by(id=submitter_user.team_id).first() if submitter_user.team_id else None
-            log.submitter_user_obj = submitter_user
-        
-        # Get flag owner info
-        if log.flag_owner_account_id:
-            # Try to find owner (could be user or team)
-            owner_user = Users.query.filter_by(id=log.flag_owner_account_id).first()
-            if owner_user:
-                log.owner_team = Teams.query.filter_by(id=owner_user.team_id).first() if owner_user.team_id else None
-                log.owner_user_obj = owner_user
-            else:
-                # Might be team account
-                owner_team = Teams.query.filter_by(id=log.flag_owner_account_id).first()
-                if owner_team:
-                    log.owner_team = owner_team
-                    log.owner_user_obj = None
     
     # Get Docker status
     connected, docker_info = _get_docker_status()
     
     return render_template('container_cheat.html',
                          cheat_logs=cheat_logs,
+                         accounts=_cheat_accounts(cheat_logs),
+                         is_teams_mode=get_config('user_mode') == 'teams',
                          connected=connected,
                          docker_info=docker_info,
                          active_page='cheats')
@@ -436,8 +432,16 @@ def cheats_export():
     writer = csv.writer(output)
     writer.writerow([
         'timestamp', 'challenge_id', 'challenge_name', 'cheater_account_id',
-        'cheater_user_id', 'flag_owner_account_id', 'submitted_flag_hash', 'ip_address'
+        'cheater_user_id', 'flag_owner_account_id', 'submitted_flag_hash', 'ip_address',
+        'cheater_account_name', 'flag_owner_account_name'
     ])
+
+    accounts = _cheat_accounts(cheat_logs)
+
+    def name(account_id):
+        text = (accounts[account_id].name or '') if account_id in accounts else ''
+        # Players choose these names: never let a spreadsheet run one as a formula
+        return "'" + text if text[:1] in ('=', '+', '-', '@', '\t', '\r') else text
 
     for log in cheat_logs:
         writer.writerow([
@@ -448,7 +452,9 @@ def cheats_export():
             log.user_id if log.user_id is not None else '',
             log.flag_owner_account_id if log.flag_owner_account_id is not None else '',
             log.submitted_flag_hash or '',
-            log.ip_address or ''
+            log.ip_address or '',
+            name(log.account_id),
+            name(log.flag_owner_account_id)
         ])
 
     # Create response
@@ -529,13 +535,9 @@ def delete_instance(instance_id):
         if not instance:
             return jsonify({'error': 'Instance not found'}), 404
         
-        # Stop container if running
-        if instance.status == 'running' and instance.container_id:
-            container_service.stop_instance(instance, user_id=None, reason='admin_delete')
-        
-        # Delete from database
-        db.session.delete(instance)
-        db.session.commit()
+        # Stop it first (also while it is starting), then delete the row
+        if not container_service.delete_instance(instance, user_id=None, reason='admin_delete'):
+            return jsonify({'error': 'Could not stop the instance, so it was not deleted - please try again'}), 500
         
         return jsonify({'success': True})
             
@@ -596,17 +598,23 @@ def api_bulk_delete():
             return jsonify({'error': 'No instance IDs provided'}), 400
         
         deleted_count = 0
+        failed = []
+        # One waiting budget for stops other requests have begun, not one per row
+        deadline = container_service.delete_deadline()
         for instance_id in instance_ids:
             instance = ContainerInstance.query.get(instance_id)
             if instance:
-                # Stop container if running
-                if instance.status in ('running', 'provisioning') and instance.container_id:
-                    container_service.stop_instance(instance, user_id=None, reason='admin_bulk_delete')
-                
-                db.session.delete(instance)
-                deleted_count += 1
-        
-        db.session.commit()
+                if container_service.delete_instance(instance, user_id=None, reason='admin_bulk_delete',
+                                                     deadline=deadline):
+                    deleted_count += 1
+                else:
+                    failed.append(f'#{instance_id}')
+
+        if failed:
+            return jsonify({
+                'error': f"Deleted {deleted_count}; could not stop and delete {', '.join(failed)} - please try again",
+                'deleted': deleted_count
+            }), 500
         
         return jsonify({'success': True, 'deleted': deleted_count})
             
@@ -683,6 +691,10 @@ def list_cheats():
         limit = min(int(request.args.get('limit', 100)), 500)
         
         attempts = anticheat_service.get_cheat_attempts(limit=limit)
+        accounts = _cheat_accounts(attempts)
+
+        def name(account_id):
+            return accounts[account_id].name if account_id in accounts else None
         
         result = []
         for attempt in attempts:
@@ -690,8 +702,10 @@ def list_cheats():
                 'id': attempt.id,
                 'challenge_id': attempt.challenge_id,
                 'account_id': attempt.account_id,
+                'account_name': name(attempt.account_id),
                 'user_id': attempt.user_id,
                 'flag_owner_account_id': attempt.flag_owner_account_id,
+                'flag_owner_account_name': name(attempt.flag_owner_account_id),
                 'timestamp': attempt.timestamp.isoformat(),
                 'ip_address': attempt.ip_address
             })
@@ -1021,7 +1035,6 @@ def test_challenge(challenge_id):
     it appears in the dashboard and can be stopped with the existing controls.
     """
     try:
-        import time
         from CTFd.utils import get_config as get_ctfd_config
         from CTFd.utils.user import get_current_user
 
@@ -1081,6 +1094,10 @@ def test_challenge(challenge_id):
             'logs': logs
         })
 
+    except ContainerError as e:
+        # Expected refusals answer like the player route (busy, Docker
+        # unreachable: 503 with Retry-After)
+        return error_response(e)
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 

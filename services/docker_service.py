@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 from ..utils.backoff import Backoff
 from ..utils.caps import filter_caps
-from ..utils.errors import DockerUnavailable
+from ..utils.errors import DockerUnavailable, ImageNotAvailable
 from ..utils.reconcile import container_labels, owned_containers
 
 logger = logging.getLogger(__name__)
@@ -387,10 +387,7 @@ class DockerService:
             
         except docker.errors.ImageNotFound:
             logger.error(f"Docker image not found: {image}")
-            raise Exception(
-                f"Docker image '{image}' is not available on the Docker host. "
-                f"Pull it first (docker pull {image})"
-            )
+            raise ImageNotAvailable(image)
         except docker.errors.APIError as e:
             logger.error(f"Docker API error: {e}")
             raise Exception(f"Failed to create container: {e}")

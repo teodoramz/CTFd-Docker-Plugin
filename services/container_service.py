@@ -7,6 +7,9 @@ import uuid as uuid_module
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from flask import request
+from sqlalchemy import inspect
+from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.orm.attributes import set_committed_value
 from CTFd.models import db
 from CTFd.utils import get_config
 from ..models.instance import ContainerInstance
@@ -17,8 +20,8 @@ from .flag_service import FlagService
 from .port_manager import PortManager
 from ..utils.errors import (
     AlreadySolved, ChallengeUnavailable, ContainerError, ContainerLimitReached,
-    DockerUnavailable, ProvisioningBusy, RenewalLimitReached, StartInProgress,
-    StoppedDuringStart,
+    DockerUnavailable, ImageNotAvailable, ProvisioningBusy, RenewalLimitReached,
+    StartInProgress, StoppedDuringStart,
 )
 from ..utils.access import may_start
 from ..utils.caps import split_caps
@@ -35,6 +38,9 @@ logger = logging.getLogger(__name__)
 
 STOPPED_DURING_START = ("This instance was stopped before it finished starting. "
                         "Start it again if you still need it.")
+
+#: How long an admin delete waits for a stop another request has begun
+DELETE_WAIT_SECONDS = 20.0
 
 
 class NonRetryableProvisionError(Exception):
@@ -288,30 +294,52 @@ class ContainerService:
         )
         if condition is not None:
             query = query.filter(condition)
+        loaded = self._loaded_values(instance)
         try:
             changed = query.update(values, synchronize_session=False)
             db.session.commit()
         except Exception:
             db.session.rollback()
             raise
-        self._reload(instance)
+        self._reload(instance, loaded)
         return changed == 1
 
     @staticmethod
-    def _reload(instance: ContainerInstance):
-        """Read the row again (a new transaction: commit came first)."""
-        try:
-            db.session.refresh(instance)
-        except Exception:
-            # Deleted meanwhile (admin delete): keep the loaded values
-            pass
+    def _loaded_values(instance: ContainerInstance) -> dict:
+        """The column values loaded now (a commit drops them from the instance)."""
+        return {attr.key: instance.__dict__[attr.key]
+                for attr in inspect(ContainerInstance).column_attrs if attr.key in instance.__dict__}
 
     @staticmethod
-    def _still_provisioning(instance: ContainerInstance) -> bool:
-        """Is the row still 'provisioning'? (fresh read: no stop arrived)"""
+    def _reload(instance: ContainerInstance, loaded: dict):
+        """
+        Read the row again (a new transaction: commit came first). When an
+        admin deleted it meanwhile, the instance keeps the values loaded
+        before the commit, detached from the session: the start or stop that
+        still works on it needs them to clean up.
+        """
+        try:
+            db.session.refresh(instance)
+        except InvalidRequestError:
+            if instance in db.session:
+                db.session.expunge(instance)
+            for key, value in loaded.items():
+                set_committed_value(instance, key, value)
+        except Exception as e:
+            logger.warning(f"Could not read an instance again: {e}")
+
+    @staticmethod
+    def _stored_status(instance_id: int):
+        """The row's status now (a new transaction); None when it is deleted."""
         db.session.commit()
-        status = db.session.query(ContainerInstance.status).filter(
-            ContainerInstance.id == instance.id).scalar()
+        return db.session.query(ContainerInstance.status).filter(
+            ContainerInstance.id == instance_id).scalar()
+
+    def _still_provisioning(self, instance: ContainerInstance) -> bool:
+        """Is the row still 'provisioning'? (fresh read: no stop arrived)"""
+        instance_id, loaded = instance.id, self._loaded_values(instance)
+        status = self._stored_status(instance_id)
+        self._reload(instance, loaded)
         return status == 'provisioning'
 
     def _discard_container(self, container_id):
@@ -621,9 +649,11 @@ class ContainerService:
                     # Success: the row owns the container now
                     break
                     
-                except (NonRetryableProvisionError, DockerUnavailable, StoppedDuringStart):
-                    # Retrying cannot help (the container itself is broken, the
-                    # Docker host is gone, or the instance was stopped) - undo
+                except (NonRetryableProvisionError, ImageNotAvailable, DockerUnavailable,
+                        StoppedDuringStart):
+                    # Retrying cannot help (the container itself is broken, its
+                    # image is missing, the Docker host is gone, or the
+                    # instance was stopped) - undo
                     # this attempt and propagate to the outer handler.
                     self._discard_container(container_id)
                     self.port_manager.release_ports(allocated)
@@ -656,6 +686,14 @@ class ContainerService:
                 raise StoppedDuringStart(STOPPED_DURING_START) from e
 
             logger.error(f"Error provisioning container: {e}")
+            self._create_audit_log(
+                'instance_start_failed',
+                instance_id=instance.id,
+                challenge_id=instance.challenge_id,
+                account_id=instance.account_id,
+                details={'error': str(e)},
+                severity='error',
+            )
 
             # Send notification (an unreachable Docker host is reported by the
             # rate-limited infrastructure alert instead, not once per click)
@@ -944,6 +982,8 @@ class ContainerService:
             logger.warning(f"Cannot stop instance {instance.uuid} in state {instance.status}")
             return False
 
+        instance_uuid = instance.uuid  # for the log, even if the row is deleted meanwhile
+
         # The row was read again by the claim: container ids and ports written
         # by a start that finished first are visible here. A start still in
         # progress has none yet; it removes its own container and ports.
@@ -1020,7 +1060,7 @@ class ContainerService:
                 details={'reason': reason}
             )
             
-            logger.info(f"Stopped instance {instance.uuid} (reason: {reason})")
+            logger.info(f"Stopped instance {instance_uuid} (reason: {reason})")
             
             return True
             
@@ -1030,9 +1070,52 @@ class ContainerService:
             try:
                 self._set_status(instance, ('stopping',), 'error', extra_data={'error': str(e)})
             except Exception as e2:
-                logger.error(f"Could not mark instance {instance.uuid} failed: {e2}")
+                logger.error(f"Could not mark instance {instance_uuid} failed: {e2}")
             return False
-    
+
+    @staticmethod
+    def delete_deadline() -> float:
+        """Until when a delete that starts now waits for other requests' stops."""
+        return time.time() + DELETE_WAIT_SECONDS
+
+    def delete_instance(self, instance: ContainerInstance, user_id: int, reason: str, deadline: float = None) -> bool:
+        """
+        Delete the instance's row, after stopping the instance like any other
+        stop (stop_instance): a start in progress loses and removes its own
+        container and ports, a stop another request has begun is waited for
+        until ``deadline`` (time.time(); default DELETE_WAIT_SECONDS from
+        now). An 'error' row that still has a container (a stop that failed)
+        is stopped too.
+
+        Returns:
+            True when the row is gone; False when the container could not be
+            stopped - the row stays then, so nothing is left running unseen.
+        """
+        if deadline is None:
+            deadline = self.delete_deadline()
+        instance_id, instance_uuid = instance.id, instance.uuid
+        owns_container = bool(instance.container_id or instance.container_ids)
+
+        if instance.status in ACTIVE_STATES or (instance.status == 'error' and owns_container):
+            stopped = self.stop_instance(instance, user_id, reason=reason)
+            status = self._stored_status(instance_id)
+            while status == 'stopping' and time.time() < deadline:
+                time.sleep(0.25)
+                status = self._stored_status(instance_id)
+            if status is None:
+                return True  # deleted by another request
+            if status not in FINAL_STATES:
+                logger.warning(f"Instance {instance_uuid} is not deleted: it could not be stopped "
+                               f"(stop: {stopped}, state: {status})")
+                return False
+
+        # Final rows only: never one that a stop is working on
+        ContainerInstance.query.filter(
+            ContainerInstance.id == instance_id,
+            ContainerInstance.status.in_(FINAL_STATES + ('error',)),
+        ).delete(synchronize_session=False)
+        return self._stored_status(instance_id) is None  # commits first
+
     def cleanup_expired_instances(self):
         """
         Background job: Cleanup expired instances

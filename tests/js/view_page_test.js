@@ -505,6 +505,20 @@ test('a start stopped by another tab says so', async () => {
     assert.match(page.screen().text, /stopped before it finished/);
 });
 
+test('a missing image shows the server\'s message and is not asked for again', async () => {
+    const page = new Page();
+    await page.open(1);
+    await page.answer('/api/v1/containers/info/1', 200, NOT_FOUND);
+    page.click('container_request', 1);
+    await page.answer('/api/v1/containers/request', 503,
+                      { error: 'This challenge is not available right now. Please tell an organiser.',
+                        code: 'image_missing' });
+    assert.match(page.screen().text, /not available right now\. Please tell an organiser/);
+    assert.deepStrictEqual(page.screen().visible, ['create-chal']);
+    await page.advance(150000);
+    assert.strictEqual(page.requestsTo('/api/v1/containers/request').length, 1);
+});
+
 (async () => {
     let failed = 0;
     for (const [name, fn] of tests) {

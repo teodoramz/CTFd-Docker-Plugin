@@ -7,6 +7,7 @@ import math
 import os
 import logging
 from flask import Flask
+from werkzeug.exceptions import BadRequest
 from CTFd.plugins import register_plugin_assets_directory, register_plugin_script
 from CTFd.plugins.challenges import CHALLENGE_CLASSES, BaseChallenge
 from CTFd.models import db, Solves
@@ -55,6 +56,17 @@ from .routes.user import set_services as set_user_services
 from .routes.admin import set_services as set_admin_services
 
 logger = logging.getLogger(__name__)
+
+
+def _refused(message):
+    """
+    HTTP 400 in CTFd's error format, for challenge create/update. CTFd answers
+    ChallengeCreateException / ChallengeUpdateException with a 500; its API
+    (flask-restx) sends the ``data`` of an HTTP exception as the body.
+    """
+    error = BadRequest(message)
+    error.data = {'success': False, 'errors': {'': [message]}}
+    return error
 
 
 class ContainerChallengeType(BaseChallenge):
@@ -194,7 +206,7 @@ class ContainerChallengeType(BaseChallenge):
             try:
                 fields = challenge_port_fields(port_input or {'internal_port': 22}, connection_type)
             except PortSpecError as e:
-                raise ChallengeCreateException(f'Ports: {e}')
+                raise _refused(f'Ports: {e}')
             mapped_data.update(fields)
         # ==========================================
         
@@ -355,7 +367,7 @@ class ContainerChallengeType(BaseChallenge):
                 fields = challenge_port_fields(source, connection_type,
                                                current_internal_port=challenge.internal_port)
             except PortSpecError as e:
-                raise ChallengeUpdateException(f'Ports: {e}')
+                raise _refused(f'Ports: {e}')
             for key, value in (fields or {}).items():
                 setattr(challenge, key, value)
 

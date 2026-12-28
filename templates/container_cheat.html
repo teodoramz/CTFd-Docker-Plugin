@@ -5,6 +5,21 @@
 {% endblock %}
 
 {% block panel %}
+{# Team in team mode, user in user mode; the id alone when the account is gone #}
+{% macro account_link(account_id) %}
+	{% set account = accounts.get(account_id) %}
+	{% if account and is_teams_mode %}
+		<a href="{{ url_for('admin.teams_detail', team_id=account.id) }}">
+			<i class="fas fa-users"></i> {{ account.name }}
+		</a>
+	{% elif account %}
+		<a href="{{ url_for('admin.users_detail', user_id=account.id) }}">
+			<i class="fas fa-user"></i> {{ account.name }}
+		</a>
+	{% else %}
+		Account #{{ account_id if account_id else 'N/A' }}
+	{% endif %}
+{% endmacro %}
 
 	<div class="d-flex justify-content-between align-items-center mb-3">
 		<h4 class="mb-0">Cheat Log</h4>
@@ -47,32 +62,8 @@
 				<td class="text-center">
 					<code>{{ log.submitted_flag_hash[:20] }}...</code>
 				</td>
-				<td class="text-center">
-					{% if log.owner_team %}
-						<a href="{{ url_for('admin.teams_detail', team_id=log.owner_team.id) }}">
-							<i class="fas fa-users"></i> {{ log.owner_team.name }}
-						</a>
-					{% elif log.owner_user_obj %}
-						<a href="{{ url_for('admin.users_detail', user_id=log.owner_user_obj.id) }}">
-							<i class="fas fa-user"></i> {{ log.owner_user_obj.name }}
-						</a>
-					{% else %}
-						Account #{{ log.flag_owner_account_id if log.flag_owner_account_id else 'N/A' }}
-					{% endif %}
-				</td>
-				<td class="text-center">
-					{% if log.submitter_team %}
-						<a href="{{ url_for('admin.teams_detail', team_id=log.submitter_team.id) }}">
-							<i class="fas fa-users"></i> {{ log.submitter_team.name }}
-						</a>
-					{% elif log.submitter_user_obj %}
-						<a href="{{ url_for('admin.users_detail', user_id=log.submitter_user_obj.id) }}">
-							<i class="fas fa-user"></i> {{ log.submitter_user_obj.name }}
-						</a>
-					{% else %}
-						Account #{{ log.account_id }}
-					{% endif %}
-				</td>
+				<td class="text-center">{{ account_link(log.flag_owner_account_id) }}</td>
+				<td class="text-center">{{ account_link(log.account_id) }}</td>
 			</tr>
 			{% endfor %}
 		</tbody>

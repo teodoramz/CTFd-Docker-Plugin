@@ -271,7 +271,8 @@ capture the flag once yourself.
   must then be the tag on the Docker host; compose services are refused
   without a tag. Give a tag.
 - **Image not pulled on the Docker host** → instance fails fast (players
-  get a generic error, the dry run shows the reason); pull via Settings →
+  read "This challenge is not available right now. Please tell an
+  organiser.", the dry run shows the image name); pull via Settings →
   Pull Docker Image.
 - **Container exits at start** → usually capabilities (see above) or a
   command that terminates; the dry run shows the logs.

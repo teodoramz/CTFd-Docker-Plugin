@@ -68,3 +68,33 @@ class DockerUnavailable(ContainerError):
 
 class RenewalLimitReached(ContainerError):
     status_code = 409
+
+
+class TeamRequired(ContainerError):
+    """Team mode: the user is not on a team, so there is no account to act for."""
+    status_code = 403
+
+
+class ImageMissing(ContainerError):
+    """
+    What a player is told when the challenge's image is not on the Docker
+    host. No Retry-After: only an organiser can fix it.
+    """
+    status_code = 503
+    code = 'image_missing'
+
+
+IMAGE_MISSING_MESSAGE = 'This challenge is not available right now. Please tell an organiser.'
+
+
+class ImageNotAvailable(Exception):
+    """
+    The image is not on the Docker host, with its name: for the log, the
+    audit entry, the alert and the dry run. Not a ContainerError - players
+    get ImageMissing instead.
+    """
+
+    def __init__(self, image):
+        super().__init__(f"Docker image '{image}' is not available on the Docker host. "
+                         f"Pull it first (docker pull {image})")
+        self.image = image

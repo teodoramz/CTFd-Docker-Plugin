@@ -99,6 +99,9 @@ Notes:
   and logs; a second stop returns at once. A start turns `running` only
   while the row is still `provisioning`: after a stop during the start it
   removes what it created and answers 409 `stopped`.
+- An admin delete is a stop followed by the deletion of the row
+  (`ContainerService.delete_instance`). It waits for a stop another request
+  has begun and keeps the row when the container could not be stopped.
 - Starts of one account run one at a time (Redis lock
   `containers:start_lock:<account>`, a lock inside the worker without
   Redis). After taking the lock the start reads in a new transaction: under
@@ -140,12 +143,13 @@ Challenge fields are validated when a challenge is saved (`create()` /
 `update()` of the challenge type, reached by the admin forms, the CSV import
 and the API): ports, flag pattern, compose file, capabilities, lifetime
 values and tmpfs mounts. A refused value raises CTFd's
-`ChallengeCreateException` / `ChallengeUpdateException` with the reason and
-nothing is stored.
+`ChallengeCreateException` / `ChallengeUpdateException` with the reason
+(invalid ports: an HTTP 400 in the same format) and nothing is stored.
 5. **Verification** then `running` + Redis expiration key.
 
 Images are **never pulled during provisioning** — docker-py would block a
-web worker for minutes. Missing images fail fast; admins pull via the
+web worker for minutes. Missing images fail fast (503 `image_missing` for
+the player, `utils/errors.py`); admins pull via the
 settings page (background thread + status polling).
 
 ### Container labels

@@ -20,6 +20,7 @@ Needs Flask, Flask-SQLAlchemy, SQLAlchemy and cryptography (CTFd's own
 dependencies); the tests that use it are skipped when they are missing.
 """
 import importlib
+import importlib.util
 import os
 import sys
 import threading
@@ -72,7 +73,9 @@ def _current_user():
         return None
     if not hasattr(g, 'stub_user'):
         uid = request.headers.get('X-Test-User')
-        g.stub_user = SimpleNamespace(id=int(uid), team_id=None, name=f'user{uid}') if uid else None
+        team = request.headers.get('X-Test-Team')  # team mode: the user's team
+        g.stub_user = SimpleNamespace(id=int(uid), team_id=int(team) if team else None,
+                                      name=f'user{uid}') if uid else None
     return g.stub_user
 
 
@@ -118,19 +121,27 @@ def _install():
         __tablename__ = 'users'
         id = db.Column(db.Integer, primary_key=True)
         name = db.Column(db.String(128))
+        team_id = db.Column(db.Integer)
+
+    class Teams(db.Model):
+        __tablename__ = 'teams'
+        id = db.Column(db.Integer, primary_key=True)
+        name = db.Column(db.String(128))
 
     def get_config(key, default=None):
         return _state.config.get(key, default)
 
     _module('CTFd', __path__=[])
-    _module('CTFd.models', db=db, Challenges=Challenges, Solves=Solves, Users=Users)
+    _module('CTFd.models', db=db, Challenges=Challenges, Solves=Solves, Users=Users, Teams=Teams)
     _module('CTFd.utils', __path__=[], get_config=get_config)
     _module('CTFd.utils.user', get_current_user=_current_user, get_current_user_attrs=_current_user,
             get_ip=lambda *a, **k: '127.0.0.1', is_admin=lambda: False)
     _module('CTFd.utils.decorators', authed_only=_identity, during_ctf_time_only=_identity,
-            require_verified_emails=_identity)
+            require_verified_emails=_identity, admins_only=_identity)
     _module('CTFd.utils.config', __path__=[])
     _module('CTFd.utils.config.visibility', challenges_visible=lambda: True)
+    _module('CTFd.utils.security', __path__=[])
+    _module('CTFd.utils.security.auth', generate_nonce=lambda: 'nonce')
     cache = SimpleNamespace(cache=SimpleNamespace(_write_client=None))
     _module('CTFd.cache', cache=cache)
 
@@ -146,12 +157,14 @@ def _install():
 
     models = importlib.import_module(f'{PACKAGE}.models')
     mods = SimpleNamespace(
-        db=db, Challenges=Challenges, Solves=Solves, cache=cache, package=package,
-        models=models,
+        db=db, Challenges=Challenges, Solves=Solves, Users=Users, Teams=Teams, cache=cache,
+        package=package, models=models,
         container_service=importlib.import_module(f'{PACKAGE}.services.container_service'),
         flag_service=importlib.import_module(f'{PACKAGE}.services.flag_service'),
+        anticheat_service=importlib.import_module(f'{PACKAGE}.services.anticheat_service'),
         port_manager=importlib.import_module(f'{PACKAGE}.services.port_manager'),
         user_routes=importlib.import_module(f'{PACKAGE}.routes.user'),
+        admin_routes=importlib.import_module(f'{PACKAGE}.routes.admin'),
         errors=importlib.import_module(f'{PACKAGE}.utils.errors'),
         ratelimit=importlib.import_module(f'{PACKAGE}.utils.ratelimit'),
     )
@@ -160,11 +173,50 @@ def _install():
     return mods
 
 
+def plugin_init():
+    """
+    The plugin's __init__.py (the challenge type: create / update) as a
+    module, on the stand-in CTFd. It is loaded next to the package made by
+    _install(), whose services and routes it finds under their names.
+    """
+    name = f'{PACKAGE}.plugin_init'
+    if name in sys.modules:
+        return sys.modules[name]
+    m = _install()
+
+    class BaseChallenge:
+        pass
+
+    _module('CTFd.plugins', __path__=[], register_plugin_assets_directory=None, register_plugin_script=None)
+    _module('CTFd.plugins.challenges', CHALLENGE_CLASSES={}, BaseChallenge=BaseChallenge)
+    _module('CTFd.utils.modes', get_model=lambda: m.Users)
+    _module('CTFd.exceptions', __path__=[])
+    _module('CTFd.exceptions.challenges',
+            ChallengeCreateException=type('ChallengeCreateException', (Exception,), {}),
+            ChallengeUpdateException=type('ChallengeUpdateException', (Exception,), {}))
+    services = sys.modules[f'{PACKAGE}.services']
+    for service in ('DockerService', 'FlagService', 'ContainerService', 'AntiCheatService',
+                    'PortManager', 'NotificationService'):
+        setattr(services, service, None)
+    routes = sys.modules[f'{PACKAGE}.routes']
+    routes.user_bp, routes.admin_bp = m.user_routes.user_bp, m.admin_routes.admin_bp
+
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, '__init__.py'))
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = PACKAGE  # its relative imports are the package's
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 class LifecycleDocker:
     """
     Docker host stand-in for ContainerService: containers are recorded, a
     start can be paused in its verification step (``verify_hook(cid)``) and
-    a stop in ``stop_hook(cid)``.
+    a stop in ``stop_hook(cid)``. Knobs: ``connected`` (False: the host is
+    unreachable), ``missing_images`` (creating a container from one fails
+    like DockerService does when the image is not on the host) and
+    ``failing_stops`` (that many stops fail; the container keeps running).
     """
 
     base_url = 'fake://docker'
@@ -177,12 +229,16 @@ class LifecycleDocker:
         self.stop_calls = []
         self.verify_hook = None
         self.stop_hook = None
+        self.connected = True
+        self.missing_images = set()
+        self.failing_stops = 0
 
     def is_connected(self):
-        return True
+        return self.connected
 
     def unavailable_error(self):
-        raise AssertionError('Docker is always reachable in these tests')
+        return _state.modules.errors.DockerUnavailable(
+            'The challenge server cannot be reached right now - please try again in a minute')
 
     def create_network(self, **kwargs):
         return True
@@ -190,7 +246,12 @@ class LifecycleDocker:
     def remove_network(self, name):
         return True
 
+    def get_container_logs(self, container_id, tail=100):
+        return ''
+
     def create_container(self, **kwargs):
+        if kwargs.get('image') in self.missing_images:
+            raise _state.modules.errors.ImageNotAvailable(kwargs['image'])
         cid = uuid_lib.uuid4().hex + uuid_lib.uuid4().hex
         with self.lock:
             self.containers[cid] = dict(kwargs.get('labels') or {})
@@ -216,6 +277,9 @@ class LifecycleDocker:
             self.stop_hook(container_id)
         with self.lock:
             self.stop_calls.append(container_id)
+            if self.failing_stops > 0:
+                self.failing_stops -= 1
+                return False
             self.containers.pop(container_id, None)
         return True
 
@@ -226,6 +290,22 @@ class LifecycleDocker:
     def live(self):
         with self.lock:
             return dict(self.containers)
+
+
+class Notifications:
+    """Records the Discord alerts the plugin sends."""
+
+    def __init__(self):
+        self.errors = []
+
+    def notify_error(self, operation, error_msg):
+        self.errors.append((operation, error_msg))
+
+    def notify_infra(self, *args, **kwargs):
+        pass
+
+    def notify_cheat(self, *args, **kwargs):
+        pass
 
 
 class Expiry:
@@ -316,15 +396,21 @@ def make_world(tmp_path, snapshot=True, redis=True, config=None):
     with app.app_context():
         flag_service = m.flag_service.FlagService()
     ports = m.port_manager.PortManager(30000, 30099)
-    service = m.container_service.ContainerService(docker, flag_service, ports, None)
+    notifications = Notifications()
+    service = m.container_service.ContainerService(docker, flag_service, ports, notifications)
+    anticheat = m.anticheat_service.AntiCheatService(flag_service)
     m.user_routes.set_services(service, flag_service, None)
     m.user_routes._memory_counter = m.ratelimit.MemoryCounter()  # rate limits without Redis
+    m.admin_routes.set_services(docker, service, anticheat, flag_service)
     if 'containers_user' not in app.blueprints:
         app.register_blueprint(m.user_routes.user_bp)
+    if 'containers_admin' not in app.blueprints:
+        app.register_blueprint(m.admin_routes.admin_bp)
 
     return SimpleNamespace(app=app, db=db, m=m, docker=docker, service=service, redis=redis_client,
                            expiry=expiry, Instance=m.models.ContainerInstance, Flag=m.models.ContainerFlag,
-                           Audit=m.models.ContainerAuditLog, snapshot=snapshot)
+                           Audit=m.models.ContainerAuditLog, snapshot=snapshot,
+                           notifications=notifications)
 
 
 def in_app(world, fn, *args, **kwargs):
@@ -357,11 +443,27 @@ class Runner(threading.Thread):
         return self.result, self.error
 
 
-def post(world, user, path, body):
+def _headers(user, team):
+    headers = {'X-Test-User': str(user)}
+    if team is not None:
+        headers['X-Test-Team'] = str(team)
+    return headers
+
+
+def post(world, user, path, body, team=None):
     """A player request through the real blueprint (own app and request context)."""
     with world.app.test_client() as client:
-        r = client.post(path, json=body, headers={'X-Test-User': str(user)})
+        r = client.post(path, json=body, headers=_headers(user, team))
         return r.status_code, r.get_json()
+
+
+def call(world, method, path, user=1, team=None, body=None):
+    """Any request (player or admin route); returns the full test response."""
+    with world.app.test_client() as client:
+        kwargs = {'headers': _headers(user, team)}
+        if method != 'GET':
+            kwargs['json'] = body if body is not None else {}
+        return client.open(path, method=method, **kwargs)
 
 
 def rows(world, **filters):

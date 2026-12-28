@@ -301,7 +301,7 @@ Web Terminal Lab,Pwn,Terminal and SSH,mylab:1.0,"terminal:7681:http, ssh:22:ssh,
 | `tmpfs` | Writable tmpfs mounts, quoted: `"/tmp:size=16m, /run"` | empty |
 | `compose_yaml` | Multi-container definition (quoted multi-line YAML) | empty |
 
-**⚠️ IMPORTANT:** the Docker image must already be pulled on the Docker host — images are not pulled automatically at instance start (use the Pull Docker Image card in Settings). Give the tag the image has there; without one Docker uses `:latest` (compose services must have a tag).
+**⚠️ IMPORTANT:** the Docker image must already be pulled on the Docker host — images are not pulled automatically at instance start (use the Pull Docker Image card in Settings); until then players read "This challenge is not available right now. Please tell an organiser." Give the tag the image has there; without one Docker uses `:latest` (compose services must have a tag).
 
 3. **Upload CSV** and wait for import to complete: each row is created in turn, with a progress bar
 4. **Check results**: a refused row is listed with its number and the reason, the other rows are created; when every row succeeds the page moves on to Admin → Challenges after 3 seconds
@@ -373,7 +373,7 @@ Access: **Admin → Containers → Instances**
   - Created and expiry time, renewals used and the lifetime
   - Endpoints (label, protocol, host port)
   - Action: *Terminate & Delete* (running and provisioning rows)
-- **Bulk actions**: *Delete Selected* (stop + delete the ticked rows) and *Emergency Stop* (stop every running or provisioning instance, rows kept). Logs and a stop that keeps the row are in the [admin API](./docs/API.md#instances)
+- **Bulk actions**: *Delete Selected* (stop + delete the ticked rows, also ones still starting) and *Emergency Stop* (stop every running or provisioning instance, rows kept). Logs and a stop that keeps the row are in the [admin API](./docs/API.md#instances)
 
 ### Cheat Detection
 
@@ -385,8 +385,7 @@ Shows all detected flag-sharing attempts with:
 - Timestamp
 - Challenge name
 - Flag hash
-- Original owner
-- Second submitter
+- Original owner and second submitter (the team in team mode, the user otherwise)
 - **Refresh** and **Export CSV** buttons
 
 The submitter only sees "Incorrect". Whether an account is banned depends on *Auto-ban on Flag Reuse* in Settings; the audit entry records the policy and any banned accounts.

@@ -18,7 +18,10 @@ from ..models.challenge import ContainerChallenge
 from ..services.redis_service import raw_redis_client
 from ..utils import ratelimit as rl
 from ..utils.access import is_playable
-from ..utils.errors import ChallengeLocked, ChallengeUnavailable, ContainerError
+from ..utils.errors import (
+    IMAGE_MISSING_MESSAGE, ChallengeLocked, ChallengeUnavailable, ContainerError,
+    ImageMissing, ImageNotAvailable, TeamRequired,
+)
 from ..utils.lifetime import renewals_left
 from ..utils.ports import connection_payload, endpoints_from_ports_map
 
@@ -54,6 +57,9 @@ def error_response(e, action='process the request'):
     themselves (busy, Docker unreachable, a start in progress) carry a
     Retry-After header, and "busy" a "code" the challenge page waits on.
     """
+    if isinstance(e, ImageNotAvailable):
+        # The image name is for the organisers (log, audit, alert) only
+        e = ImageMissing(IMAGE_MISSING_MESSAGE)
     if isinstance(e, ContainerError):
         body = {'error': str(e)}
         if e.code:
@@ -88,8 +94,9 @@ def account_ratelimit(limit, interval=60):
     Limit a POST route per account (user, or team in team mode), with a
     per-address ceiling (setting rate_limit_per_address) against abuse.
     CTFd's own ratelimit decorator counts per client address only, so a
-    class behind one NAT address shared one budget. 503 answers (all
-    provisioning slots busy, Docker host unreachable) are not counted.
+    class behind one NAT address shared one budget. 503 answers that pass by
+    themselves (Retry-After: all provisioning slots busy, Docker host
+    unreachable) are not counted.
     See utils/ratelimit.py.
     """
     def decorator(f):
@@ -117,7 +124,7 @@ def account_ratelimit(limit, interval=60):
                 return response
 
             response = make_response(f(*args, **kwargs))
-            if response.status_code == 503:
+            if response.status_code == 503 and 'Retry-After' in response.headers:
                 try:
                     rl.refund(store, decision)
                 except Exception as e:
@@ -215,7 +222,7 @@ def get_account_id():
     
     if is_team_mode:
         if not user.team_id:
-            raise Exception("You must be on a team to access this feature")
+            raise TeamRequired("You must be on a team to use challenge instances")
         return user.team_id, True
     else:
         return user.id, False
@@ -326,7 +333,7 @@ def list_running():
         return jsonify({'challenge_ids': [i.challenge_id for i in instances]})
 
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return error_response(e, 'list the running containers')
 
 
 @user_bp.route('/info/<int:challenge_id>', methods=['GET'])
@@ -383,7 +390,7 @@ def get_container_info(challenge_id):
         })
         
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return error_response(e, 'load the container info')
 
 
 @user_bp.route('/renew', methods=['POST'])
@@ -489,7 +496,7 @@ def stop_container():
             return jsonify({'error': 'Failed to stop container'}), 500
 
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return error_response(e, 'stop the container')
 
 
 @user_bp.route('/restart', methods=['POST'])

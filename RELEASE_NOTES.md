@@ -17,6 +17,7 @@ Changes since v1.0.0 of this fork of [phannhat17/CTFd-Docker-Plugin](https://git
 - **v2.1.2**: the reconcile job no longer removes running instances after a failed or partial container listing; the request limit counts per account (with a separate ceiling per address), so a classroom behind one address is not throttled; a busy start answers `busy` with `Retry-After` and the page retries by itself; each background job runs once when CTFd has several workers.
 - **v2.1.3**: two starts at the same moment from one account give one instance; a stop during start-up wins and leaves no container behind; a stop runs once; the challenge window no longer shows another challenge's controls.
 - **v2.1.4**: the audit log table fits its card (IP on one line, details wrapped inside their column); the settings help for Max Renewals and subdomain routing matches what the plugin does; the port total counts both ends of the range.
+- **v2.1.5**: a missing image and a user without a team get a clear answer instead of a server error; the cheat log names teams in team mode; admin deletes stop an instance that is still starting and leave no container; status codes and error texts tidied up.
 
 ## Upgrade notes
 

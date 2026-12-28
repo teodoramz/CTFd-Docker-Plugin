@@ -1,5 +1,33 @@
 # Changelog
 
+## v2.1.5
+
+### Fixed
+- **Missing image**: a start whose image is not on the Docker host answered
+  the generic 500. Players now get 503 `image_missing` ("This challenge is
+  not available right now. Please tell an organiser."), which the challenge
+  page shows and does not retry. The image name stays in the CTFd log, the
+  Discord alert and the new audit entry `instance_start_failed`, which every
+  failed start now writes
+- **Team mode, user without a team**: all player routes answer 403 "You must
+  be on a team to use challenge instances" instead of 500
+- **Cheat log names**: the page looked the account ids up among the users
+  first, so in team mode it could name the wrong team. Submitter and flag
+  owner are now teams in team mode and users in user mode; the API
+  (`account_name`, `flag_owner_account_name`) and the CSV export (two new
+  last columns) carry the names too
+- **Status codes**: the admin dry run answers "busy" and "Docker unreachable"
+  with 503 like the player route (other refusals with their own status too),
+  500 only for a start that failed; an invalid port spec in a challenge
+  create or update answers 400 instead of 500, with the same message
+- **Error texts**: `/info`, `/stop` and `/running` no longer return the text
+  of an unexpected error; it is in the CTFd log only
+- **Admin delete** (*Terminate & Delete*, *Delete Selected*): an instance that
+  was still starting was deleted without a stop, its container was left to
+  the reconcile job and the player got a server error. Deleting now stops
+  the instance first in every state, waits for a stop in progress, and keeps
+  the row (with an error) when the container could not be stopped
+
 ## v2.1.4
 
 ### Fixed

@@ -79,9 +79,11 @@ infrastructure alert is sent per 15 minutes. No CTFd restart is needed.
 
 Instance creation **fails fast** if the image is missing on the Docker host;
 nothing is pulled mid-request (a pull inside a web request would freeze
-platform workers). The player gets a generic "Could not start the container"
-error; the reason ("Docker image … is not available on the Docker host")
-is in the CTFd log, the Discord provisioning-error alert and the dry run.
+platform workers). The player reads "This challenge is not available right
+now. Please tell an organiser." (HTTP 503, not retried by the page); the
+reason with the image name ("Docker image … is not available on the Docker
+host") is in the CTFd log, the audit log (`instance_start_failed`), the
+Discord provisioning-error alert and the dry run.
 Use the **Pull Docker Image** card on the Settings page — the pull runs in a
 background thread and the card asks for its status every 2 s until it is
 done or failed. The card stops watching after 5 minutes; the pull itself
@@ -100,10 +102,16 @@ directly on the Docker host.
   another status (or none) to see stopped, solved or error rows. 20 rows per
   page; the page reloads itself every 15 s.
 - **Per-instance action**: *Terminate & Delete* (trash button, on running
-  and provisioning rows) stops the container and removes the row. Bulk:
-  tick rows + **Delete Selected**. Container logs, a stop that keeps the row
-  and deleting all `solved` rows are available through the
-  [admin API](API.md#instances) only.
+  and provisioning rows) stops the container and removes the row; an
+  instance that is still starting is stopped too and leaves no container.
+  Bulk: tick rows + **Delete Selected**. A row whose container could not be
+  stopped (Docker unreachable) is kept, with an error message: delete it
+  again later. Container logs, a stop that keeps the row and deleting all
+  `solved` rows are available through the [admin API](API.md#instances)
+  only.
+- **Keep `solved` rows while the event runs**: deleting one (*Delete
+  Selected* or the API) also deletes its flag record, and that flag handed to
+  another team is then no longer recognised as flag sharing.
 - **Emergency Stop**: immediately stops *all* running and provisioning
   instances (rows are kept as `stopped`). Use when the Docker host is melting.
 - The **Time** column shows when the instance was created and when it
@@ -119,7 +127,9 @@ account and shows the connection info, the **generated flag** and the first
 log lines, plus the lifetime and renewal limit the instance got. A
 container that dies on startup makes the test fail with the reason
 (capabilities, bad command, a read-only root filesystem without the tmpfs
-mount the image writes to, …). The instance is a normal one — stop it
+mount the image writes to, …), and so does a missing image, with its name.
+While the platform is busy or the Docker host is unreachable the test says
+so; run it again a little later. The instance is a normal one — stop it
 from the table below. Page auto-refresh pauses while a result is displayed.
 
 Run a dry run for every challenge before doors open.
@@ -136,6 +146,7 @@ Event types:
 |-------|---------|
 | `instance_created` / `instance_started` / `instance_renewed` | Lifecycle |
 | `instance_stopped_<reason>` | Stop with reason: `manual`, `expired`, `solved`, `restart`, `died` (container vanished), `stale` (stuck-state recovery), `admin`, `admin_delete`, `admin_bulk_delete`, `emergency_stop` |
+| `instance_start_failed` | A start failed; `error` in the details is the reason (missing image, container that died at once, …) |
 | `flag_submitted_correct` | Correct solve |
 | `flag_reuse_detected` | **Cheat**: someone submitted another account's flag |
 | `flag_of_other_account_after_solve` | A team that already solved the challenge submitted another account's flag (warning, not a cheat — see below) |
@@ -148,7 +159,9 @@ Event types:
 Fires when a random-mode flag issued to another account **for the same
 challenge** is submitted (a flag of a different challenge is simply
 "Incorrect", whoever it belongs to). The submitter only sees "Incorrect";
-an audit entry and a Discord alert are written. Export CSV available.
+an audit entry and a Discord alert are written. The page, the CSV export
+and the API name the flag owner and the submitter by team in team mode and
+by user otherwise (the id alone once the account is deleted).
 
 What else happens depends on **Auto-ban on Flag Reuse** in Settings:
 
@@ -225,7 +238,7 @@ treated as belonging to the local deployment.
 
 | Symptom | Likely cause / fix |
 |---------|--------------------|
-| "Docker image … is not available on the Docker host" (CTFd log, provisioning-error alert, dry run; players see "Could not start the container") | Pull the image (Settings → Pull Docker Image) under exactly the name the challenge uses; an image without a tag means `:latest` |
+| "Docker image … is not available on the Docker host" (CTFd log, audit log, provisioning-error alert, dry run; players see "This challenge is not available right now. Please tell an organiser.") | Pull the image (Settings → Pull Docker Image) under exactly the name the challenge uses; an image without a tag means `:latest` |
 | "Container failed to start: … last logs: …" | The image can't run with the challenge's hardening — usually missing capabilities (e.g. nginx needs `CHOWN,SETUID,SETGID,NET_BIND_SERVICE`), a bad command, or `Read-only file system` with a read-only root filesystem (add the directory to the tmpfs mounts). The dry run shows the same diagnostics |
 | "Capabilities: not allowed: …" when saving or importing | The challenge asks for a capability outside the allowed list or a misspelt one; the message lists the allowed set — see [CHALLENGE_AUTHORING.md](CHALLENGE_AUTHORING.md#security--capabilities) |
 | "Starting... you are in the queue" on the challenge page, or "The platform is starting many containers right now" | Global provision throttle engaged — expected under load; the page asks again by itself for up to two minutes. Raise *Max Simultaneous Provisions* if the Docker host has headroom |

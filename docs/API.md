@@ -15,7 +15,8 @@ status unless noted otherwise.
 All player endpoints require a logged-in user (`@authed_only`), the CTF to be
 running (`@during_ctf_time_only`) and a verified email when verification is
 enabled; `GET /running` only requires the login. In team mode the user must
-belong to a team (a user without one gets a 500); instances are owned by
+belong to a team (a user without one gets a `403`, "You must be on a team
+to use challenge instances", on every player route); instances are owned by
 the **account** (team in team mode, user otherwise).
 
 Rate limits count per account (team in team mode, user otherwise), so
@@ -25,8 +26,8 @@ address. Each `POST` route also has a per-address ceiling against abuse
 per route). Windows are fixed (one minute from the first request). A
 refused request gets `429` with `{"error": "Too many requests - please wait
 N seconds and try again.", "message": "<same text>", "code": "rate_limited"}`
-and a `Retry-After: N` header. `503` answers (busy, Docker host unreachable)
-are not counted.
+and a `Retry-After: N` header. `503` answers with a `Retry-After` (busy,
+Docker host unreachable) are not counted; `image_missing` is.
 
 ### `POST /request` — fetch (or reuse) an instance
 Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
@@ -82,11 +83,11 @@ Errors (JSON `{"error": "…"}`, the message is meant for the player):
 |--------|------|
 | 400 | `challenge_id` missing (all `POST` routes) |
 | 404 | Unknown, hidden or not-yet-visible challenge (also for `/restart` and `/renew`) |
-| 403 | Prerequisites of the challenge not solved; concurrent-container limit reached (the message names the blocking challenges) |
+| 403 | Team mode and the user is not on a team (all player routes); prerequisites of the challenge not solved; concurrent-container limit reached (the message names the blocking challenges) |
 | 409 | Challenge already solved (unless *Allow starting a challenge again after it is solved* is on); renewal limit reached (`"Maximum renewals (1) reached"`); the instance was stopped (Terminate, Restart, expiry) before it finished starting: `"code": "stopped"`, nothing of it is left running |
 | 429 | Another start for the same account was still in progress after waiting 30 s for it (`Retry-After: 3`, no `code`); rate limit (`"code": "rate_limited"`, `Retry-After` = seconds left in the window) |
-| 503 | Global provisioning throttle saturated: `"code": "busy"`, `Retry-After: 3` — ask again then (the challenge page does so by itself for up to two minutes); Docker host unreachable ("The challenge server cannot be reached right now"): `"code": "docker_unavailable"`, `Retry-After: 30` |
-| 500 | Anything else, including an image missing on the Docker host or a container that dies right after start. `/request`, `/renew` and `/restart` answer with a generic message (`"Could not start the container - please try again, or contact an admin if it keeps failing."`, "renew" / "restart" for the others); the reason is in the CTFd log and, for a failed start, the provisioning-error alert |
+| 503 | Global provisioning throttle saturated: `"code": "busy"`, `Retry-After: 3` — ask again then (the challenge page does so by itself for up to two minutes); Docker host unreachable ("The challenge server cannot be reached right now"): `"code": "docker_unavailable"`, `Retry-After: 30`; the challenge's image is missing on the Docker host ("This challenge is not available right now. Please tell an organiser."): `"code": "image_missing"`, no `Retry-After` — asking again does not help, and the challenge page does not |
+| 500 | Anything else, including a container that dies right after start. Every player route answers with a generic message (`"Could not start the container - please try again, or contact an admin if it keeps failing."`, "renew", "restart", "stop", … for the others); the reason is in the CTFd log and, for a failed start (a missing image too), the audit entry `instance_start_failed` and the provisioning-error alert |
 
 ### `GET /info/<challenge_id>` — current instance state
 Not rate-limited. Returns `{"status": "not_found"}` when the account has no
@@ -94,7 +95,7 @@ running or provisioning instance of the challenge (also after stopping one
 that has expired or whose container is gone), otherwise the same shape as
 `/request` with `"status": "running" | "provisioning"`. It does not check the
 challenge's visibility (it only ever returns the account's own instance);
-an unexpected failure is a `500` with the exception text.
+an unexpected failure is a `500` with a generic message.
 
 ### `POST /renew` — extend expiry
 Rate limit: 10/min per account. Body: `{"challenge_id": <int>}`
@@ -118,7 +119,7 @@ when there is nothing to stop, and `{"success": true}` when another request
 is stopping the instance right now (it is stopped once). Stopping an
 instance that is still starting wins: the start ends with 409
 `"code": "stopped"`. A failed stop is a `500` (`"Failed to stop container"`
-or the exception text).
+or a generic message).
 
 ### `POST /restart` — fresh instance, fresh flag
 Rate limit: 6/min per account. Body: `{"challenge_id": <int>}`
@@ -153,11 +154,11 @@ All endpoints require an admin session (`@admins_only`).
 |----------|-------------|
 | `GET /api/instances` | List instances, newest first. Query: `status`, `challenge_id`, `account_id`, `limit` (default 100, at most 500). Returns `{"instances": [...]}` with `id`, `uuid`, `challenge_id`, `challenge_name`, `account_id`, `container_id`, `port`, `ports` and `endpoints` (same shape as the player API), `status`, `created_at`, `expires_at`, `stopped_at`, `renewal_count`, and the challenge's effective `max_renewals` and `timeout_minutes` |
 | `POST /api/instances/<id>/stop` | Stop one instance and keep the row (audit reason `admin`) |
-| `DELETE /api/instances/<id>` | Stop (if running) and delete the DB row — the dashboard's *Terminate & Delete* |
+| `DELETE /api/instances/<id>` | Stop the instance, then delete the DB row — the dashboard's *Terminate & Delete*. Works in every state: a start in progress is stopped (the player gets 409 `stopped`, its container and ports are removed), a stop in progress is waited for (up to 20 s). `500` with the row kept when the container could not be stopped |
 | `GET /api/instances/<id>/logs` | Last 500 container log lines: `{"logs": "…"}`; 404 without a container id |
-| `POST /api/bulk-delete` | Body `{"instance_ids": [..]}` — stop (running/provisioning) + delete many; returns `{"success": true, "deleted": N}` |
+| `POST /api/bulk-delete` | Body `{"instance_ids": [..]}` — the same for many; returns `{"success": true, "deleted": N}`. When some could not be stopped the others are still deleted and the answer is a `500` with `error` (naming them) and `deleted` |
 | `POST /api/bulk/emergency-stop` | Stop **all** running/provisioning instances; returns `{"success": true, "stopped": N}` |
-| `POST /api/bulk/cleanup-solved` | Delete all `solved` rows (no button on the dashboard) |
+| `POST /api/bulk/cleanup-solved` | Delete all `solved` rows. No button on the dashboard on purpose: the database deletes the flag records of those instances with them, so a solved flag passed to another account is afterwards only "Incorrect" — no cheat log entry, no alert. Use it after the event |
 | `POST /api/cleanup/expired` | Trigger the expired-instance sweep now |
 | `POST /api/cleanup/old` | Trigger the old-row cleanup now |
 
@@ -180,9 +181,12 @@ returned) and returns:
   "logs": "first log lines"  // last 20 lines one second after the start
 }
 ```
-Every failure is a `500` with the reason in `error` (missing image,
-container that dies right after start, busy provisioning slots, …). In
-team mode the admin must be on a team (`400` otherwise).
+Refusals answer like the player's `/request`, with the same `code` and
+`Retry-After`: `503` for busy provisioning slots (`busy`) and an unreachable
+Docker host (`docker_unavailable`), `409` for a challenge the admin's account
+has solved, and so on. A start that fails is a `500` with the reason in
+`error` (missing image with its name, container that dies right after
+start, …). In team mode the admin must be on a team (`400` otherwise).
 
 ### Docker & images
 
@@ -205,9 +209,9 @@ team mode the admin must be on a team (`400` otherwise).
 | Endpoint | Description |
 |----------|-------------|
 | `GET /api/stats` | Counters: `total_instances`, `running`, `stopped`, `solved`, `error`, `total_attempts`, `cheat_attempts`, `docker_connected` |
-| `GET /api/cheats` | Recent cheat attempts: `{"cheats": [...]}`. Query: `limit` (default 100, at most 500) |
+| `GET /api/cheats` | Recent cheat attempts: `{"cheats": [...]}` with `account_id` / `account_name` (who submitted) and `flag_owner_account_id` / `flag_owner_account_name`: teams in team mode, users otherwise; a name is `null` when the account is gone. Query: `limit` (default 100, at most 500) |
 | `GET /audit/export` | Audit log as CSV — honours the same filters as the audit page (≤10 000 rows) |
-| `GET /cheats/export` | Cheat log as CSV (≤10 000 rows) |
+| `GET /cheats/export` | Cheat log as CSV (≤10 000 rows); the last two columns are the names of the submitting account and the flag owner (a name that starts like a spreadsheet formula gets a leading `'`) |
 | `POST /api/notifications/test` | Body `{"type": "connection" \| "demo_cheat" \| "demo_error", "url": "…"}` — test the Discord webhook |
 
 ### Import
@@ -231,9 +235,9 @@ global setting; 1–10080 minutes and 1–1000 renewals), `read_only_rootfs`
 scoring fields. Invalid ports, SSH username, flag pattern, compose file,
 capabilities, lifetime values or tmpfs mounts are refused with CTFd's error
 format, e.g.
-`{"success": false, "errors": {"": ["Ports: Label \"web\" is used twice"]}}`
-(CTFd answers these with HTTP 500 for both create and update; nothing is
-saved).
+`{"success": false, "errors": {"": ["Ports: Label \"web\" is used twice"]}}`.
+Nothing is saved. Invalid ports answer HTTP 400; the others 500, which is
+what CTFd itself answers for a refused create or update.
 
 The admin view of a challenge (`GET /api/v1/challenges/<id>` as admin) also
 returns `read_only_rootfs`, `tmpfs`, `effective_timeout_minutes` and

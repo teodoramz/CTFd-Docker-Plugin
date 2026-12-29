@@ -280,9 +280,12 @@ def test_two_restarts_at_once_leave_one_instance(world):
     for r in runners:
         r.start()
     answers = [r.outcome()[0] for r in runners]
-    statuses = [s for s, _ in answers]
-    assert all(s == 200 for s in statuses), answers
-    uuids = {b['instance_uuid'] for _, b in answers}
+    # Usually both get the same instance. When the second restart comes just
+    # as the first one finishes, it stops that instance and starts its own:
+    # the first is then told so (409), not given an address that is gone.
+    refused = [b for s, b in answers if s != 200]
+    assert len(refused) <= 1 and all(b.get('code') == 'stopped' for b in refused), answers
+    uuids = {b['instance_uuid'] for s, b in answers if s == 200}
     live = live_rows(world)
     assert len(live) == 1
     assert live[0][0] in uuids and old not in uuids
@@ -496,4 +499,58 @@ def test_start_after_a_stopped_start_works(world):
     world.docker.verify_hook = None
     s, b = request(world, 1)
     assert s == 200 and b['status'] == 'created'
+    assert_clean(world, live_expected=1)
+
+
+# ---------------------------------------------------------------------------
+# C. A stop or delete just after the instance was marked running, before the
+#    player's request has answered
+
+
+def admin_delete(world):
+    inst = world.Instance.query.one()
+    assert world.service.delete_instance(inst, user_id=None, reason='admin_delete') is True
+
+
+def user_stop(world):
+    inst = world.Instance.query.filter_by(status='running').one()
+    assert world.service.stop_instance(inst, user_id=None, reason='admin') is True
+
+
+def before_after_start(world, action):
+    """The action finishes between the 'running' write and the start's last steps."""
+    original = world.service._after_start
+
+    def wrapped(*args, **kwargs):
+        world.service._after_start = original
+        assert stub.Runner(world, action, world).run_now() is None
+        return original(*args, **kwargs)
+    world.service._after_start = wrapped
+
+
+def after_after_start(world, action):
+    """The action finishes after them, just before the answer."""
+    original = world.service._after_start
+
+    def wrapped(*args, **kwargs):
+        world.service._after_start = original
+        original(*args, **kwargs)
+        assert stub.Runner(world, action, world).run_now() is None
+    world.service._after_start = wrapped
+
+
+@pytest.mark.parametrize('path', ['request', 'restart'])
+@pytest.mark.parametrize('when', [before_after_start, after_after_start], ids=['before', 'after'])
+@pytest.mark.parametrize('action,left', [(admin_delete, []), (user_stop, ['stopped'])],
+                         ids=['delete', 'stop'])
+@pytest.mark.parametrize('snapshot', [True, False], ids=['repeatable-read', 'sqlite-default'])
+def test_ended_just_as_the_start_finishes(tmp_path, snapshot, action, left, when, path):
+    world = stub.make_world(tmp_path, snapshot=snapshot, audit_on_delete='CASCADE')
+    when(world, action)
+    s, b = {'request': request, 'restart': restart}[path](world, 1)
+    assert (s, b.get('code')) == (409, 'stopped'), b
+    assert [r[1] for r in stub.rows(world)] == left
+    assert_clean(world)
+    # The account's start lock is free again: the next start works
+    assert request(world, 1)[0] == 200
     assert_clean(world, live_expected=1)

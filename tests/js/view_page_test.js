@@ -161,7 +161,8 @@ class Page {
         this.modal = this.document.body.appendChild(this.document.createElement('div'));
         this.modal.id = 'challenge-window';
         this.modal.className = 'modal fade';
-        this.ctfd = { _internal: { challenge: {} }, lib: {}, api: {} };
+        this.ctfd = { _internal: { challenge: {} }, lib: {}, api: {},
+                      _functions: { challenge: { displaySubmissionResponse: null } } };
         this.context = this._context();
     }
 
@@ -309,6 +310,15 @@ class Page {
     async close() {
         this.modal.dispatchEvent({ type: 'hidden.bs.modal', bubbles: true, target: this.modal });
         await this.settle();
+    }
+
+    /** The theme's submitChallenge (CTFd.pages.challenge.submitChallenge), answered with `status` */
+    async submitted(status) {
+        const response = { success: true, data: { status, message: status } };
+        const hook = this.ctfd._functions.challenge.displaySubmissionResponse;
+        if (hook) hook(response);
+        await this.settle();
+        return response;
     }
 
     click(fn, id) {
@@ -517,6 +527,75 @@ test('a missing image shows the server\'s message and is not asked for again', a
     assert.deepStrictEqual(page.screen().visible, ['create-chal']);
     await page.advance(150000);
     assert.strictEqual(page.requestsTo('/api/v1/containers/request').length, 1);
+});
+
+for (const status of ['correct', 'already_solved']) {
+    test('the instance block goes away after a flag answered ' + status, async () => {
+        const page = new Page();
+        await page.open(1);
+        await page.answer('/api/v1/containers/info/1', 200, RUNNING(page, 28001));
+        assert.deepStrictEqual(page.screen().visible, UPDATE);
+        await page.submitted(status);
+        // No loading indicator, no change until the answer
+        assert.deepStrictEqual(page.screen().visible, UPDATE);
+        await page.answer('/api/v1/containers/info/1', 200, NOT_FOUND);
+        assert.deepStrictEqual(page.screen().visible, ['create-chal']);
+        assert.doesNotMatch(page.screen().text, /28001|Expires/);
+        // The expiry timer of the ended instance is gone too
+        await page.advance(50 * 60000);
+        assert.strictEqual(page.requestsTo('/api/v1/containers/info/1').length, 2);
+    });
+}
+
+test('an instance that still runs after an already solved flag stays on screen', async () => {
+    const page = new Page();   // replay: an old flag stops nothing
+    await page.open(1);
+    await page.answer('/api/v1/containers/info/1', 200, RUNNING(page, 28001));
+    await page.submitted('already_solved');
+    await page.answer('/api/v1/containers/info/1', 200, RUNNING(page, 28001));
+    assert.deepStrictEqual(page.screen().visible, UPDATE);
+    assert.match(page.screen().text, /28001/);
+});
+
+test('a wrong or rate-limited flag asks for nothing', async () => {
+    const page = new Page();
+    await page.open(1);
+    await page.answer('/api/v1/containers/info/1', 200, RUNNING(page, 28001));
+    for (const status of ['incorrect', 'ratelimited', 'paused']) await page.submitted(status);
+    assert.strictEqual(page.requestsTo('/api/v1/containers/info/1').length, 1);
+    assert.deepStrictEqual(page.screen().visible, UPDATE);
+});
+
+test('a flag answered after the window was closed or during a start changes nothing', async () => {
+    const page = new Page();
+    await page.open(1);
+    await page.answer('/api/v1/containers/info/1', 200, RUNNING(page, 28001));
+    await page.close();
+    await page.submitted('correct');
+    assert.strictEqual(page.requests.length, 1);
+    await page.open(2);
+    await page.answer('/api/v1/containers/info/2', 200, NOT_FOUND);
+    page.click('container_request', 2);
+    await page.submitted('correct');
+    assert.strictEqual(page.requestsTo('/api/v1/containers/info/2').length, 1);
+    await page.answer('/api/v1/containers/request', 200, { status: 'created', ...RUNNING(page, 28002) });
+    assert.deepStrictEqual(page.screen().visible, UPDATE);
+});
+
+test('one refresh per flag after many windows, and a theme\'s own handler still runs', async () => {
+    const page = new Page();
+    const seen = [];
+    page.ctfd._functions.challenge.displaySubmissionResponse = r => seen.push(r.data.status);
+    for (const id of [1, 2, 1, 2]) {
+        await page.open(id);
+        await page.answer('/api/v1/containers/info/' + id, 200, RUNNING(page, 28000 + id));
+        await page.close();
+    }
+    await page.open(3);
+    await page.answer('/api/v1/containers/info/3', 200, RUNNING(page, 28003));
+    await page.submitted('correct');
+    assert.deepStrictEqual(seen, ['correct']);
+    assert.strictEqual(page.requestsTo('/api/v1/containers/info/3').length, 2);
 });
 
 (async () => {

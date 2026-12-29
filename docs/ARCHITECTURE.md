@@ -52,7 +52,7 @@ flowchart LR
 | `ContainerInstance` | `container_instances` | One row per spawned instance: owner account, container id(s), published ports, connection info (incl. the player `endpoints` list), flag (encrypted + hashed), status, expiry |
 | `ContainerFlag` | `container_flags` | Per-instance flag hash for anti-cheat (random flag mode only); unique `flag_hash` |
 | `ContainerFlagAttempt` | `container_flag_attempts` | Every submission attempt, incl. cheat flagging |
-| `ContainerAuditLog` | `container_audit_logs` | Full event trail (lifecycle, submissions, cheat detections) |
+| `ContainerAuditLog` | `container_audit_logs` | Full event trail (lifecycle, submissions, cheat detections). Entries outlive their instance: code that deletes instance rows calls `ContainerAuditLog.detach()` first (tables of older versions still have `ON DELETE CASCADE`) |
 | `ContainerConfig` | `container_config` | Key-value plugin settings |
 
 Schema upgrades on existing databases are handled by `_ensure_schema()` in
@@ -145,7 +145,9 @@ and the API): ports, flag pattern, compose file, capabilities, lifetime
 values and tmpfs mounts. A refused value raises CTFd's
 `ChallengeCreateException` / `ChallengeUpdateException` with the reason
 (invalid ports: an HTTP 400 in the same format) and nothing is stored.
-5. **Verification** then `running` + Redis expiration key.
+5. **Verification** then `running` + Redis expiration key. After the start
+   lock is released the row is read once more: stopped or deleted meanwhile
+   → 409 `stopped`.
 
 Images are **never pulled during provisioning** — docker-py would block a
 web worker for minutes. Missing images fail fast (503 `image_missing` for
@@ -238,7 +240,8 @@ instance is closed immediately so the player can fetch a fresh one.
 
 - `assets/view.{html,js}` — challenge modal: Fetch/Extend/Restart/Terminate,
   connection rendering (single/multi-port, subdomain URLs), copy-to-clipboard,
-  expiry ticker, Extend button with the extensions left. Emits
+  expiry ticker, Extend button with the extensions left. Reads the state
+  again after a correct or already solved flag. Emits
   `containers:changed` on state changes.
 - `assets/board.js` — injected globally (`register_plugin_script`); colors
   challenge tiles that have an active instance (`/api/v1/containers/running`),

@@ -440,6 +440,16 @@ class ContainerChallengeType(BaseChallenge):
         return challenge
     
     @classmethod
+    def delete(cls, challenge):
+        """
+        Delete the challenge. The database deletes its instance rows with it
+        (foreign key); their audit entries are detached first and stay.
+        """
+        ContainerAuditLog.detach(
+            db.session.query(ContainerInstance.id).filter_by(challenge_id=challenge.id))
+        super().delete(challenge)
+
+    @classmethod
     def solve(cls, user, team, challenge, request):
         """
         Called when solve is created

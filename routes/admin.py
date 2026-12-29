@@ -651,6 +651,7 @@ def api_cleanup_solved():
         
         deleted_count = 0
         for instance in solved_instances:
+            ContainerAuditLog.detach([instance.id])  # the audit trail stays
             db.session.delete(instance)
             deleted_count += 1
         

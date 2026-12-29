@@ -20,8 +20,9 @@ CTFd._internal.challenge.submit = function (preview) {
     return CTFd.api
         .post_challenge_attempt(params, body)
         .then(function (response) {
-            if (response.status === 429) return response; // Rate limit
-            if (response.status === 403) return response; // Not logged in / CTF paused
+            // Themes that submit through this function (the current core
+            // theme does not, see cvHookSubmissions)
+            cvAfterSubmission(response, challenge_id);
             return response;
         });
 };
@@ -51,7 +52,8 @@ var containersState = window.__containersView || (window.__containersView = {
     view: null,      // the challenge on screen: {id, root, start, timers, ...}
     watcher: null,   // waits for the next challenge's HTML
     watchTimer: null,
-    hooked: false    // window-close listener installed
+    hooked: false,   // window-close listener installed
+    onSubmission: null  // our displaySubmissionResponse handler
 });
 
 function cvLive(view) {
@@ -348,6 +350,38 @@ function view_container_info(challenge_id, quiet) {
     if (view) {
         loadInfo(view, quiet ? "open" : "refresh");
     }
+}
+
+// A correct flag ends the instance it belongs to: once the submission is
+// answered, ask for the instance state again so an ended instance does not
+// stay on screen. An "already solved" flag may leave a replay running, so
+// the server's answer decides. No loading indicator; nothing changes until
+// the answer. During a start, the start's own answer shows the state.
+function cvAfterSubmission(response, challenge_id) {
+    const status = response && response.data && response.data.status;
+    const view = containersState.view;
+    if ((status !== "correct" && status !== "already_solved") || !cvLive(view) || view.start
+            || (challenge_id !== undefined && view.id !== challenge_id)) {
+        return;
+    }
+    clearTimeout(view.timers.poll);
+    loadInfo(view, "poll");
+}
+
+// CTFd.js hands every submission's answer to this handler (null by default).
+// Installed once per page, a theme's own handler still runs.
+function cvHookSubmissions() {
+    const functions = window.CTFd && CTFd._functions && CTFd._functions.challenge;
+    if (!functions || (containersState.onSubmission
+            && functions.displaySubmissionResponse === containersState.onSubmission)) {
+        return;
+    }
+    const previous = functions.displaySubmissionResponse;
+    containersState.onSubmission = function (response) {
+        if (typeof previous === "function") previous(response);
+        cvAfterSubmission(response);
+    };
+    functions.displaySubmissionResponse = containersState.onSubmission;
 }
 
 // While the platform is busy starting other instances it answers 503 with
@@ -716,6 +750,7 @@ function cvWatch() {
             }
         });
     }
+    cvHookSubmissions();
     cvWatch();
 })();
 

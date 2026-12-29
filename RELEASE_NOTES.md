@@ -18,6 +18,7 @@ Changes since v1.0.0 of this fork of [phannhat17/CTFd-Docker-Plugin](https://git
 - **v2.1.3**: two starts at the same moment from one account give one instance; a stop during start-up wins and leaves no container behind; a stop runs once; the challenge window no longer shows another challenge's controls.
 - **v2.1.4**: the audit log table fits its card (IP on one line, details wrapped inside their column); the settings help for Max Renewals and subdomain routing matches what the plugin does; the port total counts both ends of the range.
 - **v2.1.5**: a missing image and a user without a team get a clear answer instead of a server error; the cheat log names teams in team mode; admin deletes stop an instance that is still starting and leave no container; status codes and error texts tidied up.
+- **v2.1.6**: the challenge window drops the ended instance right after a correct flag; audit entries stay when an instance or its challenge is deleted, also on older databases; a start whose instance was stopped or deleted at the last moment answers `stopped` instead of a dead address.
 
 ## Upgrade notes
 

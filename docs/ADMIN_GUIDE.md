@@ -108,7 +108,7 @@ directly on the Docker host.
   stopped (Docker unreachable) is kept, with an error message: delete it
   again later. Container logs, a stop that keeps the row and deleting all
   `solved` rows are available through the [admin API](API.md#instances)
-  only.
+  only. The audit entries of a deleted instance stay in the audit log.
 - **Keep `solved` rows while the event runs**: deleting one (*Delete
   Selected* or the API) also deletes its flag record, and that flag handed to
   another team is then no longer recognised as flag sharing.

@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.1.6
+
+### Fixed
+- **Challenge window after a solve**: the ended instance (link, expiry,
+  Extend, Restart, Terminate) stayed on screen until the window was opened
+  again. The window now asks for the instance state after a flag was answered
+  "correct" or "already solved"
+- **Audit entries of deleted instances**: on databases created by an older
+  version, deleting an instance (*Terminate & Delete*, *Delete Selected*,
+  `cleanup-solved`) or its challenge deleted its audit entries too. They are
+  now detached first and stay, without a schema change. An entry written just
+  after its instance was deleted is kept as well
+- **Stop or delete just as a start finishes**: the player could get a 200
+  with an address that no longer worked. The start now looks at the instance
+  once more before it answers, and answers 409 `stopped`
+
 ## v2.1.5
 
 ### Fixed

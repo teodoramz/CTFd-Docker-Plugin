@@ -24,9 +24,9 @@ class ContainerAuditLog(db.Model):
     # Context
     instance_id = db.Column(
         db.Integer, 
-        # SET NULL: audit entries outlive the instance rows that are pruned
-        # after 24 h (existing tables keep CASCADE; cleanup_old_instances
-        # detaches the entries first either way)
+        # SET NULL: audit entries outlive their instance row. Tables created
+        # by older versions still have CASCADE, so whatever deletes instance
+        # rows calls detach() first, in the same transaction
         db.ForeignKey('container_instances.id', ondelete='SET NULL')
     )
     challenge_id = db.Column(db.Integer, index=True)
@@ -53,3 +53,13 @@ class ContainerAuditLog(db.Model):
         db.Index('idx_audit_search', 'event_type', 'timestamp'),
         db.Index('idx_audit_account', 'account_id', 'timestamp'),
     )
+
+    @classmethod
+    def detach(cls, instance_ids):
+        """
+        Clear the instance reference of these instances' entries (a list of
+        ids or a query for them). Does not commit: the caller deletes the
+        instance rows in the same transaction.
+        """
+        cls.query.filter(cls.instance_id.in_(instance_ids)).update(
+            {'instance_id': None}, synchronize_session=False)

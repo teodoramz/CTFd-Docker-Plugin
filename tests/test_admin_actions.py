@@ -7,7 +7,9 @@ Admin routes on a real database (see ctfd_stub):
   (503), and 500 only for real failures, with the reason;
 - deleting an instance stops it first, like an admin stop: a start in
   progress is beaten and removes its container and ports, a stop in progress
-  is waited for, and a row whose container could not be stopped is kept.
+  is waited for, and a row whose container could not be stopped is kept;
+- the audit entries of a deleted instance stay, also on databases whose audit
+  table still has ON DELETE CASCADE on its instance reference.
 """
 import csv
 import io
@@ -308,3 +310,88 @@ def test_bulk_delete_removes_the_rest_when_one_cannot_be_stopped(world):
     assert r.status_code == 500
     assert r.get_json()['deleted'] == 1 and f'#{ids[0]}' in r.get_json()['error']
     assert len(stub.rows(world)) == 1 and len(world.docker.live()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Audit entries outlive the instance row (old tables: ON DELETE CASCADE)
+
+CREATED = ['instance_created', 'instance_started']
+
+
+@pytest.fixture(params=['CASCADE', 'SET NULL'], ids=['old-table', 'new-table'])
+def audit_world(tmp_path, request):
+    return stub.make_world(tmp_path, snapshot=False, audit_on_delete=request.param)
+
+
+def audit(world):
+    """[(event, instance_id)] in the order they were written"""
+    def q():
+        return [(a.event_type, a.instance_id)
+                for a in world.Audit.query.order_by(world.Audit.id).all()]
+    return stub.in_app(world, q)
+
+
+def detached(*events):
+    return [(event, None) for event in events]
+
+
+@pytest.mark.parametrize('delete,event', [(delete_one, 'instance_stopped_admin_delete'),
+                                          (delete_bulk, 'instance_stopped_admin_bulk_delete')],
+                         ids=['delete', 'bulk'])
+def test_audit_entries_survive_an_admin_delete(audit_world, delete, event):
+    world = audit_world
+    assert request(world).status_code == 200
+    assert stub.call(world, 'POST', '/api/v1/containers/request', user=8,
+                     body={'challenge_id': 1}).status_code == 200
+    first = stub.in_app(world, lambda: world.Instance.query.filter_by(account_id=USER).one().id)
+    assert delete(world, first)[0] == 200
+    assert [e for e, i in audit(world) if i is None] == CREATED + [event]
+    # The other instance's entries still point at it
+    assert [e for e, i in audit(world) if i is not None] == CREATED
+
+
+@both_deletes
+def test_a_row_that_is_kept_keeps_its_audit_entries_attached(audit_world, delete, ok):
+    assert request(audit_world).status_code == 200
+    iid = instance_id(audit_world)
+    audit_world.docker.failing_stops = 1
+    assert delete(audit_world, iid)[0] == 500
+    assert audit(audit_world) == [(e, iid) for e in CREATED]
+
+
+def test_audit_entries_survive_cleanup_solved(audit_world):
+    assert request(audit_world).status_code == 200
+    set_status(audit_world, 'solved')
+    r = stub.call(audit_world, 'POST', f'{ADMIN}/api/bulk/cleanup-solved')
+    assert r.get_json() == {'success': True, 'deleted': 1}
+    assert stub.rows(audit_world) == [] and audit(audit_world) == detached(*CREATED)
+
+
+def test_audit_entries_survive_the_old_row_cleanup(audit_world):
+    assert request(audit_world).status_code == 200
+    set_status(audit_world, 'stopped', stopped_at=datetime.utcnow() - timedelta(hours=25))
+    stub.in_app(audit_world, audit_world.service.cleanup_old_instances)
+    assert stub.rows(audit_world) == [] and audit(audit_world) == detached(*CREATED)
+
+
+def test_audit_entries_survive_the_deletion_of_their_challenge(audit_world):
+    world = audit_world
+    kind = stub.plugin_init().ContainerChallengeType
+    for challenge_id in (1, 2):
+        assert stub.call(world, 'POST', '/api/v1/containers/request', user=6 + challenge_id,
+                         body={'challenge_id': challenge_id}).status_code == 200
+
+    stub.in_app(world, lambda: kind.delete(world.m.models.ContainerChallenge.query.get(1)))
+    assert [r[2] for r in stub.rows(world)] == [2]
+    assert [e for e, i in audit(world) if i is None] == CREATED
+    assert [e for e, i in audit(world) if i is not None] == CREATED
+
+
+def test_an_entry_written_after_the_row_was_deleted_is_kept(audit_world):
+    """E.g. the 'started' entry of a start whose instance was deleted just then."""
+    assert request(audit_world).status_code == 200
+    iid = instance_id(audit_world)
+    assert delete_one(audit_world, iid)[0] == 200
+    stub.in_app(audit_world, lambda: audit_world.service._create_audit_log(
+        'instance_started', instance_id=iid, challenge_id=1, account_id=USER))
+    assert audit(audit_world)[-1] == ('instance_started', None)

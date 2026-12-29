@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from flask import request
 from sqlalchemy import inspect
-from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.orm.attributes import set_committed_value
 from CTFd.models import db
 from CTFd.utils import get_config
@@ -271,9 +271,12 @@ class ContainerService:
                     "please try again in a few seconds"
                 )
             try:
-                return self._create_instance_inner(challenge_id, account_id, user_id, challenge), True
+                instance = self._create_instance_inner(challenge_id, account_id, user_id, challenge)
             finally:
                 self._release_provision_slot()
+
+        self._confirm_running(instance)
+        return instance, True
 
     # ------------------------------------------------------------------
     # Status changes (rules: utils/lifecycle.py)
@@ -341,6 +344,23 @@ class ContainerService:
         status = self._stored_status(instance_id)
         self._reload(instance, loaded)
         return status == 'provisioning'
+
+    @staticmethod
+    def _confirm_running(instance: ContainerInstance):
+        """
+        Last look before a start is answered: a stop or an admin delete may
+        have ended the instance after it was marked 'running'. The container
+        belongs to that stop then (the row had its id), so there is nothing
+        to undo here. Reads the row again in a new transaction; the answer is
+        built from the values read.
+        """
+        db.session.commit()
+        try:
+            db.session.refresh(instance)
+        except InvalidRequestError:  # the row is deleted
+            raise StoppedDuringStart(STOPPED_DURING_START) from None
+        if instance.status != 'running':
+            raise StoppedDuringStart(STOPPED_DURING_START)
 
     def _discard_container(self, container_id):
         """Remove a container a failed or stopped start created (best effort)."""
@@ -702,11 +722,11 @@ class ContainerService:
             raise
 
         # The instance runs: nothing below may undo it (failures only log)
-        logger.info(f"Provisioned container {instance.container_id[:12]} for instance {instance.uuid}")
+        logger.info(f"Provisioned container {container_id[:12]} for instance {instance.uuid}")
         if use_subdomain:
             logger.info(f"Subdomain routing: https://{subdomain}.{subdomain_base_domain}")
         self._after_start(instance, challenge, allocated, {
-            'container_id': instance.container_id,
+            'container_id': container_id,
             'port': host_port,
             'ports': ports_map,
             'subdomain': subdomain if use_subdomain else None
@@ -1109,12 +1129,28 @@ class ContainerService:
                                f"(stop: {stopped}, state: {status})")
                 return False
 
-        # Final rows only: never one that a stop is working on
-        ContainerInstance.query.filter(
+        self._delete_final_row(instance_id)
+        return self._stored_status(instance_id) is None
+
+    @staticmethod
+    def _delete_final_row(instance_id: int):
+        """
+        Delete the row if it is in a final state (never one that a stop is
+        working on) and keep its audit entries, in one transaction. The row
+        lock comes first, so its state cannot change in between.
+        """
+        row = ContainerInstance.query.filter(
             ContainerInstance.id == instance_id,
             ContainerInstance.status.in_(FINAL_STATES + ('error',)),
-        ).delete(synchronize_session=False)
-        return self._stored_status(instance_id) is None  # commits first
+        )
+        try:
+            if row.with_entities(ContainerInstance.id).with_for_update().first():
+                ContainerAuditLog.detach([instance_id])
+                row.delete(synchronize_session=False)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
 
     def cleanup_expired_instances(self):
         """
@@ -1289,10 +1325,8 @@ class ContainerService:
                         instance_id=instance.id,
                         flag_status='invalidated'
                     ).delete()
-                    # Keep the audit trail: detach entries instead of letting the
-                    # foreign key cascade delete them with the instance
-                    ContainerAuditLog.query.filter_by(instance_id=instance.id).update(
-                        {'instance_id': None}, synchronize_session=False)
+                    # Keep the audit trail (old tables cascade the delete)
+                    ContainerAuditLog.detach([instance.id])
                     
                     db.session.delete(instance)
                     db.session.commit()
@@ -1341,18 +1375,29 @@ class ContainerService:
         """
         Create audit log entry. Committed right away by default: several
         callers add the entry after their own last commit, and an entry that
-        is only added to the session is lost when the request ends.
+        is only added to the session is lost when the request ends. When the
+        instance row was deleted meanwhile, the entry is written without the
+        reference to it.
         """
-        log = ContainerAuditLog(
-            event_type=event_type,
-            ip_address=request.remote_addr if request else None,
-            user_agent=request.headers.get('User-Agent') if request else None,
-            **kwargs
-        )
-        db.session.add(log)
+        def add(**values):
+            db.session.add(ContainerAuditLog(
+                event_type=event_type,
+                ip_address=request.remote_addr if request else None,
+                user_agent=request.headers.get('User-Agent') if request else None,
+                **values
+            ))
+
+        add(**kwargs)
         if commit:
             try:
-                db.session.commit()
+                try:
+                    db.session.commit()
+                except IntegrityError:
+                    if kwargs.get('instance_id') is None:
+                        raise
+                    db.session.rollback()
+                    add(**dict(kwargs, instance_id=None))
+                    db.session.commit()
             except Exception as e:
                 db.session.rollback()
                 logger.warning(f"Could not write audit entry {event_type}: {e}")

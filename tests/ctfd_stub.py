@@ -185,7 +185,14 @@ def plugin_init():
     m = _install()
 
     class BaseChallenge:
-        pass
+        @classmethod
+        def delete(cls, challenge):
+            # CTFd's order: bulk deletes, one commit at the end
+            challenge_id = challenge.id
+            m.Solves.query.filter_by(challenge_id=challenge_id).delete()
+            m.Challenges.query.filter_by(id=challenge_id).delete()
+            cls.challenge_model.query.filter_by(id=challenge_id).delete()
+            m.db.session.commit()
 
     _module('CTFd.plugins', __path__=[], register_plugin_assets_directory=None, register_plugin_script=None)
     _module('CTFd.plugins.challenges', CHALLENGE_CLASSES={}, BaseChallenge=BaseChallenge)
@@ -326,11 +333,25 @@ class Expiry:
         self.scheduled[uuid] = self.scheduled.get(uuid, 0) + seconds
 
 
-def make_world(tmp_path, snapshot=True, redis=True, config=None):
+def _recreate_audit_table(db, table, on_delete):
+    from sqlalchemy import text
+    from sqlalchemy.schema import CreateTable
+    ddl = str(CreateTable(table).compile(db.engine))
+    assert 'ON DELETE SET NULL' in ddl
+    with db.engine.begin() as conn:
+        conn.execute(text(f'DROP TABLE {table.name}'))
+        conn.execute(text(ddl.replace('ON DELETE SET NULL', f'ON DELETE {on_delete}')))
+
+
+def make_world(tmp_path, snapshot=True, redis=True, config=None, audit_on_delete=None):
     """
     A Flask app on a fresh SQLite file with the plugin's tables, a
     ContainerService on a fake Docker host, the player blueprint, one
     container challenge per entry of ``challenges`` (ids 1 and 2).
+
+    ``audit_on_delete`` ('CASCADE' or 'SET NULL') switches SQLite's foreign
+    keys on and creates the audit table with that rule on its instance
+    reference: CASCADE is what databases of older versions still have.
     """
     from flask import Flask
     from sqlalchemy import event
@@ -362,6 +383,8 @@ def make_world(tmp_path, snapshot=True, redis=True, config=None):
             cur = dbapi_connection.cursor()
             cur.execute('PRAGMA journal_mode=WAL')
             cur.execute('PRAGMA busy_timeout=30000')
+            if audit_on_delete:
+                cur.execute('PRAGMA foreign_keys=ON')
             cur.close()
             if snapshot:
                 # BEGIN is sent by the listener below, at the first statement
@@ -374,6 +397,8 @@ def make_world(tmp_path, snapshot=True, redis=True, config=None):
 
         engine.dispose()
         db.create_all()
+        if audit_on_delete:
+            _recreate_audit_table(db, m.models.ContainerAuditLog.__table__, audit_on_delete)
 
         Config = m.models.ContainerConfig
         for key, value in {'port_range_start': '30000', 'port_range_end': '30099',
@@ -436,6 +461,11 @@ class Runner(threading.Thread):
             self.result = in_app(self.world, self.fn, *self.args, **self.kwargs)
         except BaseException as e:  # noqa - reported to the test
             self.error = e
+
+    def run_now(self):
+        """Run to the end in its own thread, from inside another request; the exception or None."""
+        self.start()
+        return self.outcome()[1]
 
     def outcome(self, timeout=30):
         self.join(timeout)
